@@ -30,10 +30,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,10 +70,43 @@ def log(msg: str) -> None:
     print(msg, file=sys.stderr)
 
 
+RETRYABLE_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    urllib.error.URLError,
+    http.client.HTTPException,
+)
+HTTP_ATTEMPTS = 5
+
+
+def _retry_http(label: str, fn, attempts: int = HTTP_ATTEMPTS):
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except RETRYABLE_ERRORS as error:
+            if (
+                isinstance(error, urllib.error.HTTPError)
+                and error.code not in (408, 429)
+                and error.code < 500
+            ):
+                raise
+            if attempt == attempts - 1:
+                raise
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            delay = 2 ** (attempt + 1)
+            log(f"[retry] {label} failed ({error}), retrying in {delay}s")
+            time.sleep(delay)
+
+
 def http_get_json(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.load(resp)
+
+    def _fetch():
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+
+    return _retry_http(url, _fetch)
 
 
 def parse_mc(v: str):
@@ -98,15 +133,19 @@ def is_release_mc(v: str) -> bool:
 
 
 def stream_sha512(url: str) -> str:
-    h = hashlib.sha512()
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        while True:
-            chunk = resp.read(1 << 16)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+
+    def _fetch() -> str:
+        h = hashlib.sha512()
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    return _retry_http(url, _fetch)
 
 
 # ---------- per-source fetchers ----------
@@ -439,17 +478,26 @@ def build_lock(per_mod: dict, optional: set, target_mc: str, fill_hash: bool) ->
 def _download_one(entry: dict, out_dir: str) -> dict:
     """Download a single jar, verify or compute sha512, return updated entry."""
     target = os.path.join(out_dir, entry["filename"])
-    h = hashlib.sha512()
     req = urllib.request.Request(entry["url"], headers={"User-Agent": UA})
     tmp = target + ".tmp"
-    with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fh:
-        while True:
-            chunk = resp.read(1 << 16)
-            if not chunk:
-                break
-            h.update(chunk)
-            fh.write(chunk)
-    digest = h.hexdigest()
+
+    def _fetch() -> str:
+        h = hashlib.sha512()
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fh:
+                while True:
+                    chunk = resp.read(1 << 16)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    fh.write(chunk)
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return h.hexdigest()
+
+    digest = _retry_http(entry["filename"], _fetch)
     expected = entry.get("sha512")
     if expected and expected != digest:
         os.unlink(tmp)

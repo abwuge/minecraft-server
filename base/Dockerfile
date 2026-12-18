@@ -4,15 +4,49 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+ARG TARGETARCH
 RUN rm -f /etc/apt/apt.conf.d/docker-clean
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
-        curl jq gettext-base ca-certificates tini \
-        python3 python3-pip python3-venv python3-tomli
+RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-${TARGETARCH},target=/var/lib/apt,sharing=locked \
+    set -eux; \
+    for attempt in 1 2 3; do \
+      if apt-get -o Acquire::Retries=3 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true update \
+        && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          curl jq gettext-base ca-certificates tini \
+          python3 python3-pip python3-venv python3-tomli; then \
+        break; \
+      fi; \
+      if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+      rm -rf /var/lib/apt/lists/*; \
+      sleep $((attempt * 5)); \
+    done
+
+# Architecture-independent package resolution runs once on the builder's native platform.
+FROM --platform=$BUILDPLATFORM azul/zulu-openjdk:25-jre-headless AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+ARG BUILDARCH
+RUN rm -f /etc/apt/apt.conf.d/docker-clean
+RUN --mount=type=cache,id=apt-cache-${BUILDARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-${BUILDARCH},target=/var/lib/apt,sharing=locked \
+    set -eux; \
+    for attempt in 1 2 3; do \
+      if apt-get -o Acquire::Retries=3 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true update \
+        && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+          curl jq gettext-base ca-certificates tini \
+          python3 python3-pip python3-venv python3-tomli; then \
+        break; \
+      fi; \
+      if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+      rm -rf /var/lib/apt/lists/*; \
+      sleep $((attempt * 5)); \
+    done
 
 # Resolve package metadata separately from the runtime layers.
-FROM system AS packages
+FROM builder AS packages
 ARG PACKAGE_REFRESH=manual
 COPY scripts/resolve-packages.py /build/resolve-packages.py
 COPY packages.toml /build/packages.toml
@@ -45,7 +79,7 @@ RUN set -eux; \
     LOADER=$(jq -r .fabric_loader_version /build/fabric.json); \
     INSTALLER=$(jq -r .fabric_installer_version /build/fabric.json); \
     mkdir -p /fabric; \
-    curl -fL --retry 3 --output /fabric/fabric-server-launch.jar \
+    curl -fL --retry 5 --retry-delay 2 --retry-all-errors --output /fabric/fabric-server-launch.jar \
         "https://meta.fabricmc.net/v2/versions/loader/${MC}/${LOADER}/${INSTALLER}/server/jar"; \
     printf '%s-%s-%s\n' "$MC" "$LOADER" "$INSTALLER" > /fabric/.fabric-version; \
     cd /fabric && java -jar fabric-server-launch.jar nogui </dev/null; \
