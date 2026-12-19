@@ -327,13 +327,16 @@ def resolve_plugins() -> dict:
             r = fetch_geysermc(p["project"], artifact=p.get("artifact", "velocity"))
         else:
             raise ValueError(p["source"])
-        return {
+        entry = {
             "name":     p["name"],
             "filename": r["filename"],
             "url":      r["url"],
             "sha512":   r["sha512"],
             "version":  r["version"],
         }
+        if r.get("_sha256"):
+            entry["_sha256"] = r["_sha256"]
+        return entry
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         out = list(ex.map(_one, PLUGINS))
     return {"loader": "velocity", "plugins": out}
@@ -475,36 +478,55 @@ def build_lock(per_mod: dict, optional: set, target_mc: str, fill_hash: bool) ->
     }
 
 
+def _public_lock(lock: dict, key: str) -> dict:
+    """Return a copy of `lock` with internal (`_`-prefixed) entry fields stripped."""
+    out = dict(lock)
+    out[key] = [
+        {k: v for k, v in entry.items() if not k.startswith("_")}
+        for entry in lock[key]
+    ]
+    return out
+
+
 def _download_one(entry: dict, out_dir: str) -> dict:
-    """Download a single jar, verify or compute sha512, return updated entry."""
+    """Download a single jar, verify sha512/_sha256, and return public entry."""
     target = os.path.join(out_dir, entry["filename"])
     req = urllib.request.Request(entry["url"], headers={"User-Agent": UA})
     tmp = target + ".tmp"
+    expected_sha256 = entry.get("_sha256")
 
-    def _fetch() -> str:
-        h = hashlib.sha512()
+    def _fetch() -> tuple[str, str | None]:
+        h512 = hashlib.sha512()
+        h256 = hashlib.sha256() if expected_sha256 else None
         try:
             with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fh:
                 while True:
                     chunk = resp.read(1 << 16)
                     if not chunk:
                         break
-                    h.update(chunk)
+                    h512.update(chunk)
+                    if h256 is not None:
+                        h256.update(chunk)
                     fh.write(chunk)
         except Exception:
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise
-        return h.hexdigest()
+        return h512.hexdigest(), (h256.hexdigest() if h256 is not None else None)
 
-    digest = _retry_http(entry["filename"], _fetch)
+    digest, digest_sha256 = _retry_http(entry["filename"], _fetch)
     expected = entry.get("sha512")
     if expected and expected != digest:
         os.unlink(tmp)
         raise RuntimeError(f"sha512 mismatch for {entry['filename']}: expected {expected} got {digest}")
+    if expected_sha256 and expected_sha256.lower() != digest_sha256:
+        os.unlink(tmp)
+        raise RuntimeError(
+            f"sha256 mismatch for {entry['filename']}: expected {expected_sha256} got {digest_sha256}"
+        )
     os.replace(tmp, target)
     log(f"  [ok] {entry['filename']} ({os.path.getsize(target)} bytes)")
-    out = dict(entry)
+    out = {k: v for k, v in entry.items() if not k.startswith("_")}
     out["sha512"] = digest
     return out
 
@@ -540,7 +562,7 @@ def main() -> None:
         lock = resolve_plugins()
         if args.download:
             lock = download_all(lock, args.download, workers=args.workers, key="plugins")
-        json.dump(lock, sys.stdout, indent=2, ensure_ascii=False)
+        json.dump(_public_lock(lock, "plugins"), sys.stdout, indent=2, ensure_ascii=False)
         print()
         return
 
@@ -548,7 +570,7 @@ def main() -> None:
         lock = resolve_mcdr_plugins()
         if args.download:
             lock = download_all(lock, args.download, workers=args.workers, key="mcdr_plugins")
-        json.dump(lock, sys.stdout, indent=2, ensure_ascii=False)
+        json.dump(_public_lock(lock, "mcdr_plugins"), sys.stdout, indent=2, ensure_ascii=False)
         print()
         return
 
@@ -568,7 +590,7 @@ def main() -> None:
     lock["fabric_installer_version"] = installer_v
     if args.download:
         lock = download_all(lock, args.download, workers=args.workers, key="mods")
-    json.dump(lock, sys.stdout, indent=2, ensure_ascii=False)
+    json.dump(_public_lock(lock, "mods"), sys.stdout, indent=2, ensure_ascii=False)
     print()
 
 

@@ -9,7 +9,6 @@ on:
       - 'config/**'
       - 'mcsm/**'
       - 'scripts/mcnet-runtime.py'
-      - 'scripts/mcsm-container.cjs'
       - 'tests/**'
       - '.github/workflows/build-images.yml'
   workflow_dispatch:
@@ -90,15 +89,17 @@ jobs:
         run: |
           python3 -B -m unittest discover -s tests
           node --test tests/mcsm.test.cjs
-          bash -n mcnet.sh proxy/entrypoint.sh shared/entrypoint.sh
+          bash -n install.sh mcnet.sh proxy/entrypoint.sh shared/entrypoint.sh
 
       - name: Check PowerShell syntax
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/mcnet.ps1", [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count) { $errors | Format-List; exit 1 }
+          foreach ($file in @('install.ps1', 'mcnet.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile("$PWD/$file", [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count) { $errors | Format-List; exit 1 }
+          }
 
       - name: Compute owner (lowercase)
         id: owner

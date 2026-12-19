@@ -1,13 +1,20 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import stat
 import struct
+import subprocess
+import tempfile
 import unittest
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-spec = importlib.util.spec_from_file_location('manager', Path(__file__).parents[1] / 'mcnet.py')
+ROOT = Path(__file__).parents[1]
+spec = importlib.util.spec_from_file_location('manager', ROOT / 'mcnet.py')
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
@@ -82,6 +89,107 @@ class ManagerTests(unittest.TestCase):
             return bytes([stream, 0, 0, 0]) + struct.pack('>I', len(data)) + data
         self.assertEqual(m.demux(frame(1, 'ok') + frame(2, 'error')), b'okerror')
         with self.assertRaises(RuntimeError): m.demux(b'broken')
+
+    def test_mcnet_sh_uses_custom_network_and_falls_back_to_mcnet(self):
+        cases = [
+            (
+                '# MCNET_NETWORK=commented\n'
+                '   # MCNET_NETWORK=indented-comment\n'
+                '  MCNET_NETWORK = custom-net  \n'
+                'MCSM_NODE_ADDRESS=127.0.0.1\n',
+                'custom-net',
+            ),
+            (
+                '# MCNET_NETWORK=commented\n'
+                'MCNET_NETWORK=   \n'
+                'MCSM_NODE_ADDRESS=127.0.0.1\n',
+                'mcnet',
+            ),
+            (
+                'MCSM_NODE_ADDRESS=127.0.0.1\n',
+                'mcnet',
+            ),
+        ]
+        for env_content, expected_net in cases:
+            with self.subTest(expected_net=expected_net, env_content=env_content):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    work = Path(tmpdir)
+                    shutil.copy2(ROOT / 'mcnet.sh', work / 'mcnet.sh')
+                    (work / '.env').write_text(env_content, encoding='utf-8')
+                    bin_dir = work / 'bin'
+                    bin_dir.mkdir()
+                    log_file = work / 'docker.log'
+                    fake_docker = bin_dir / 'docker'
+                    fake_docker.write_text(
+                        '#!/usr/bin/env bash\n'
+                        f'printf "%s\\n" "$*" >> "{log_file}"\n'
+                        'if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then exit 1; fi\n'
+                        'exit 0\n',
+                        encoding='utf-8',
+                    )
+                    fake_docker.chmod(fake_docker.stat().st_mode | stat.S_IXUSR)
+                    env = os.environ.copy()
+                    env['PATH'] = f"{bin_dir}:{env.get('PATH', '')}"
+                    proc = subprocess.run(
+                        ['bash', str(work / 'mcnet.sh'), 'ps'],
+                        cwd=work,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    calls = log_file.read_text(encoding='utf-8').splitlines()
+                    self.assertIn(f'network inspect {expected_net}', calls)
+                    self.assertIn(f'network create {expected_net}', calls)
+                    run_calls = [c for c in calls if c.startswith('run ')]
+                    self.assertEqual(len(run_calls), 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn(f'--network {expected_net} ', run_calls[0])
+
+    def test_mcnet_ps1_network_offline_init_and_safe_regex_replace(self):
+        ps1 = (ROOT / 'mcnet.ps1').read_text(encoding='utf-8')
+        # Custom MCNET_NETWORK reading with fallback and no hardcoded mcnet in docker commands
+        self.assertIn("$values['MCNET_NETWORK']", ps1)
+        self.assertIn('& docker network inspect $network', ps1)
+        self.assertIn('& docker network create $network', ps1)
+        self.assertIn('--network $network', ps1)
+        self.assertNotIn('& docker network inspect mcnet', ps1)
+        self.assertNotIn('& docker network create mcnet', ps1)
+        self.assertNotIn('--network mcnet', ps1)
+        # Comment & whitespace handling when parsing .env in Manager
+        self.assertIn("StartsWith('#')", ps1)
+        self.assertIn('$Matches[1].Trim()', ps1)
+        self.assertIn('$Matches[2].Trim()', ps1)
+        # Offline fallback for UDP connect
+        self.assertRegex(ps1, r"try\s*\{[^}]*\$udp\.Connect\('8\.8\.8\.8',80\)[^}]*\}\s*catch\s*\{[^}]*'127\.0\.0\.1'[^}]*\}\s*finally\s*\{[^}]*\$udp\.Dispose\(\)[^}]*\}")
+        # Safe MatchEvaluator instead of raw string regex replacement
+        self.assertIn('MatchEvaluator', ps1)
+        self.assertNotIn('$replacement = "$Key=$Value"', ps1)
+
+    def test_caddyfile_atomic_downloads_ci_workflow_and_gitignore(self):
+        for sh_name in ('install.sh', 'mcnet.sh'):
+            text = (ROOT / sh_name).read_text(encoding='utf-8')
+            self.assertIn('-o config/gateway/Caddyfile.tmp', text)
+            self.assertIn('mv config/gateway/Caddyfile.tmp config/gateway/Caddyfile', text)
+            self.assertNotRegex(text, r'-o config/gateway/Caddyfile(?:\s|$)')
+
+        for ps_name in ('install.ps1', 'mcnet.ps1'):
+            text = (ROOT / ps_name).read_text(encoding='utf-8')
+            self.assertIn("-OutFile 'config/gateway/Caddyfile.tmp'", text)
+            self.assertIn("Move-Item -Force 'config/gateway/Caddyfile.tmp' 'config/gateway/Caddyfile'", text)
+            self.assertNotIn("-OutFile 'config/gateway/Caddyfile'", text)
+
+        wf = (ROOT / '.github/workflows/build-images.yml').read_text(encoding='utf-8')
+        self.assertNotIn('scripts/mcsm-container.cjs', wf)
+        self.assertIn('bash -n install.sh mcnet.sh proxy/entrypoint.sh shared/entrypoint.sh', wf)
+        self.assertIn("'install.ps1'", wf)
+        self.assertIn("'mcnet.ps1'", wf)
+
+        gitignore_lines = [
+            line.strip()
+            for line in (ROOT / '.gitignore').read_text(encoding='utf-8').splitlines()
+        ]
+        self.assertIn('__pycache__/', gitignore_lines)
+        self.assertIn('*.py[cod]', gitignore_lines)
 
 
 if __name__ == '__main__': unittest.main()

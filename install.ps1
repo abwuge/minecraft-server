@@ -13,6 +13,7 @@ foreach ($file in @('.env.example','mcnet.ps1','mcnet.py')) {
     Move-Item -Force "$file.tmp" $file
 }
 New-Item -ItemType Directory -Force 'config/gateway' | Out-Null
-Invoke-WebRequest "$BaseUrl/config/gateway/Caddyfile" -OutFile 'config/gateway/Caddyfile'
+Invoke-WebRequest "$BaseUrl/config/gateway/Caddyfile" -OutFile 'config/gateway/Caddyfile.tmp'
+Move-Item -Force 'config/gateway/Caddyfile.tmp' 'config/gateway/Caddyfile'
 .\mcnet.ps1 update
 Write-Host "[install] 已就绪: $PWD"

@@ -3,8 +3,10 @@ import hashlib
 import http.client
 import importlib.util
 import io
+import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -129,6 +131,120 @@ class ResolverTests(unittest.TestCase):
             self.assertEqual((Path(tmpdir) / 'demo.jar').read_bytes(), payload)
             self.assertFalse((Path(tmpdir) / 'demo.jar.tmp').exists())
         self.assertEqual(sleeps, [2])
+
+    def test_geysermc_sha256_verified_on_download_and_stripped_from_result(self):
+        payload = b'floodgate-velocity-jar-payload'
+        expected_sha256 = hashlib.sha256(payload).hexdigest()
+        expected_sha512 = hashlib.sha512(payload).hexdigest()
+        plugin = {
+            'name': 'floodgate',
+            'source': 'geysermc',
+            'project': 'floodgate',
+            'artifact': 'velocity',
+        }
+
+        def fake_get_json(url):
+            if url == 'https://download.geysermc.org/v2/projects/floodgate':
+                return {'versions': ['2.2.2', '2.2.3']}
+            if url == 'https://download.geysermc.org/v2/projects/floodgate/versions/2.2.3/builds/latest':
+                return {
+                    'build': 123,
+                    'downloads': {
+                        'velocity': {
+                            'name': 'floodgate-velocity.jar',
+                            'sha256': expected_sha256,
+                        }
+                    },
+                }
+            raise AssertionError(f'unexpected url: {url}')
+
+        with patch.object(r, 'PLUGINS', [plugin]), patch.object(r, 'http_get_json', side_effect=fake_get_json):
+            lock = r.resolve_plugins()
+
+        self.assertEqual(len(lock['plugins']), 1)
+        self.assertEqual(lock['plugins'][0]['_sha256'], expected_sha256)
+        self.assertIsNone(lock['plugins'][0]['sha512'])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(r.urllib.request, 'urlopen', return_value=_FakeResponse(payload)):
+                downloaded = r.download_all(lock, tmpdir, key='plugins')
+            entry = downloaded['plugins'][0]
+            self.assertEqual(entry['sha512'], expected_sha512)
+            self.assertNotIn('_sha256', entry)
+            self.assertEqual(set(entry), {'name', 'filename', 'url', 'sha512', 'version'})
+            self.assertEqual((Path(tmpdir) / 'floodgate-velocity.jar').read_bytes(), payload)
+            self.assertFalse((Path(tmpdir) / 'floodgate-velocity.jar.tmp').exists())
+
+    def test_download_one_rejects_sha256_mismatch_and_cleans_tmp(self):
+        payload = b'tampered-floodgate-bytes'
+        entry = {
+            'name': 'floodgate',
+            'filename': 'floodgate-velocity.jar',
+            'url': 'https://download.geysermc.org/v2/projects/floodgate/versions/2.2.3/builds/123/downloads/velocity',
+            'sha512': None,
+            'version': '2.2.3-b123',
+            '_sha256': '0' * 64,
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(r.urllib.request, 'urlopen', return_value=_FakeResponse(payload)):
+                with self.assertRaisesRegex(RuntimeError, 'sha256 mismatch'):
+                    r._download_one(entry, tmpdir)
+            self.assertFalse((Path(tmpdir) / 'floodgate-velocity.jar').exists())
+            self.assertFalse((Path(tmpdir) / 'floodgate-velocity.jar.tmp').exists())
+
+    def test_main_plugins_json_omits_internal_sha256_with_and_without_download(self):
+        payload = b'floodgate-cli-test-bytes'
+        expected_sha256 = hashlib.sha256(payload).hexdigest()
+        expected_sha512 = hashlib.sha512(payload).hexdigest()
+        plugin = {
+            'name': 'floodgate',
+            'source': 'geysermc',
+            'project': 'floodgate',
+            'artifact': 'velocity',
+        }
+
+        def fake_get_json(url):
+            if url.endswith('/projects/floodgate'):
+                return {'versions': ['2.2.3']}
+            return {
+                'build': 45,
+                'downloads': {
+                    'velocity': {
+                        'name': 'floodgate-velocity.jar',
+                        'sha256': expected_sha256,
+                    }
+                },
+            }
+
+        # Without --download
+        stdout_no_dl = io.StringIO()
+        with patch.object(r, 'load_registry'), \
+                patch.object(r, 'PLUGINS', [plugin]), \
+                patch.object(r, 'http_get_json', side_effect=fake_get_json), \
+                patch.object(sys, 'argv', ['resolve-packages.py', '--kind', 'plugins']), \
+                patch.object(sys, 'stdout', stdout_no_dl):
+            r.main()
+        parsed_no_dl = json.loads(stdout_no_dl.getvalue())
+        self.assertNotIn('_sha256', parsed_no_dl['plugins'][0])
+        self.assertEqual(set(parsed_no_dl['plugins'][0]), {'name', 'filename', 'url', 'sha512', 'version'})
+        self.assertIsNone(parsed_no_dl['plugins'][0]['sha512'])
+
+        # With --download
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stdout_dl = io.StringIO()
+            with patch.object(r, 'load_registry'), \
+                    patch.object(r, 'PLUGINS', [plugin]), \
+                    patch.object(r, 'http_get_json', side_effect=fake_get_json), \
+                    patch.object(r.urllib.request, 'urlopen', return_value=_FakeResponse(payload)), \
+                    patch.object(sys, 'argv', ['resolve-packages.py', '--kind', 'plugins', '--download', tmpdir]), \
+                    patch.object(sys, 'stdout', stdout_dl):
+                r.main()
+            parsed_dl = json.loads(stdout_dl.getvalue())
+            self.assertNotIn('_sha256', parsed_dl['plugins'][0])
+            self.assertEqual(set(parsed_dl['plugins'][0]), {'name', 'filename', 'url', 'sha512', 'version'})
+            self.assertEqual(parsed_dl['plugins'][0]['sha512'], expected_sha512)
+            self.assertEqual((Path(tmpdir) / 'floodgate-velocity.jar').read_bytes(), payload)
 
     def test_dockerfiles_use_buildplatform_for_artifact_stages_and_valid_python(self):
         proxy_df = (ROOT / 'proxy/Dockerfile').read_text(encoding='utf-8')

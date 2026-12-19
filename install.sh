@@ -15,7 +15,8 @@ for file in .env.example mcnet.sh mcnet.py; do
   mv "$file.tmp" "$file"
 done
 mkdir -p config/gateway
-curl -fsSL "$BASE_URL/config/gateway/Caddyfile" -o config/gateway/Caddyfile
+curl -fsSL "$BASE_URL/config/gateway/Caddyfile" -o config/gateway/Caddyfile.tmp
+mv config/gateway/Caddyfile.tmp config/gateway/Caddyfile
 chmod +x mcnet.sh
 ./mcnet.sh update
 printf '[install] 已就绪: %s\n' "$PWD"

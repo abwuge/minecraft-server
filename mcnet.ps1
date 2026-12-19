@@ -16,8 +16,7 @@ function Init {
     function Set-Value($Key, $Value) {
         $pattern = "(?m)^$Key=.*$"
         if ([regex]::IsMatch($script:EnvText,$pattern)) {
-            $replacement = "$Key=$Value"
-            $script:EnvText = [regex]::Replace($script:EnvText,$pattern,$replacement)
+            $script:EnvText = [regex]::Replace($script:EnvText,$pattern,[System.Text.RegularExpressions.MatchEvaluator]{ "$Key=$Value" })
         } else { $script:EnvText += "`n$Key=$Value`n" }
     }
     foreach ($item in @(@('VELOCITY_FORWARDING_SECRET','change-me-to-random-hex',24),@('RCON_PASSWORD','change-me-rcon',16))) {
@@ -31,9 +30,17 @@ function Init {
     if (-not (Read-Value 'ONLINE_MODE')) { Set-Value 'ONLINE_MODE' 'true' }
     if (-not (Read-Value 'WHITE_LIST')) { Set-Value 'WHITE_LIST' (Read-Value 'ONLINE_MODE') }
     if (-not (Read-Value 'MCSM_NODE_ADDRESS') -and -not (Read-Value 'MCSM_PUBLIC_URL')) {
+        $address = '127.0.0.1'
         $udp = New-Object Net.Sockets.UdpClient
-        try { $udp.Connect('8.8.8.8',80); Set-Value 'MCSM_NODE_ADDRESS' $udp.Client.LocalEndPoint.Address.ToString() }
-        finally { $udp.Dispose() }
+        try {
+            $udp.Connect('8.8.8.8',80)
+            $address = $udp.Client.LocalEndPoint.Address.ToString()
+        } catch {
+            $address = '127.0.0.1'
+        } finally {
+            $udp.Dispose()
+        }
+        Set-Value 'MCSM_NODE_ADDRESS' $address
     }
     [IO.File]::WriteAllText((Join-Path $PWD '.env'),$script:EnvText,(New-Object Text.UTF8Encoding $false))
     Write-Host '[init] 配置已就绪'
@@ -42,18 +49,22 @@ function Manager {
     Init
     $values = @{}
     Get-Content '.env' | ForEach-Object {
-        if ($_ -match '^([^#=]+)=(.*)$') { $values[$Matches[1]] = $Matches[2] }
+        $line = $_.Trim()
+        if ($line -and -not $line.StartsWith('#') -and $line -match '^([^=]+)=(.*)$') {
+            $values[$Matches[1].Trim()] = $Matches[2].Trim()
+        }
     }
     $owner = if ($values['GHCR_OWNER']) { $values['GHCR_OWNER'] } else { 'abwuge' }
     $tag = if ($values['IMAGE_TAG']) { $values['IMAGE_TAG'] } else { 'latest' }
     $image = if ($values['IMAGE_PROXY']) { $values['IMAGE_PROXY'] } else { "ghcr.io/$owner/mc-proxy:$tag" }
-    & docker network inspect mcnet 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) { & docker network create mcnet | Out-Null }
+    $network = if ($values['MCNET_NETWORK']) { $values['MCNET_NETWORK'] } else { 'mcnet' }
+    & docker network inspect $network 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { & docker network create $network | Out-Null }
     if ($args[0] -eq 'update') {
         & docker pull $image
         if ($LASTEXITCODE -ne 0) { throw '管理镜像拉取失败' }
     }
-    & docker run --rm --network mcnet --env-file .env --env "MCNET_HOST_TIMEZONE=$([TimeZoneInfo]::Local.Id)" -v "${PWD}:/mcnet-host" -v "${PWD}/data/whitelist:/whitelist" -v /var/run/docker.sock:/var/run/docker.sock --entrypoint python3 $image /mcnet-host/mcnet.py @args
+    & docker run --rm --network $network --env-file .env --env "MCNET_HOST_TIMEZONE=$([TimeZoneInfo]::Local.Id)" -v "${PWD}:/mcnet-host" -v "${PWD}/data/whitelist:/whitelist" -v /var/run/docker.sock:/var/run/docker.sock --entrypoint python3 $image /mcnet-host/mcnet.py @args
     if ($LASTEXITCODE -ne 0) { throw "mcnet 执行失败 ($LASTEXITCODE)" }
 }
 function Refresh {
@@ -64,7 +75,8 @@ function Refresh {
         Move-Item -Force "$f.tmp" $f
     }
     New-Item -ItemType Directory -Force 'config/gateway' | Out-Null
-    Invoke-WebRequest "$sourceUrl/config/gateway/Caddyfile" -OutFile 'config/gateway/Caddyfile'
+    Invoke-WebRequest "$sourceUrl/config/gateway/Caddyfile" -OutFile 'config/gateway/Caddyfile.tmp'
+    Move-Item -Force 'config/gateway/Caddyfile.tmp' 'config/gateway/Caddyfile'
 }
 switch ($Command) {
     'help' {

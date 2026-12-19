@@ -66,11 +66,25 @@ if not zone:
 print(zone or 'Etc/UTC')
 PYTZ
 }
+_network() {
+  python3 - <<'PYNET'
+from pathlib import Path
+values = {}
+for line in Path('.env').read_text().splitlines():
+    s = line.strip()
+    if s and not s.startswith('#') and '=' in s:
+        k, v = s.split('=', 1)
+        values[k.strip()] = v.strip()
+print(values.get('MCNET_NETWORK') or 'mcnet')
+PYNET
+}
 _manager() {
   _init
-  docker network inspect mcnet >/dev/null 2>&1 || docker network create mcnet >/dev/null
+  local network
+  network="$(_network)"
+  docker network inspect "$network" >/dev/null 2>&1 || docker network create "$network" >/dev/null
   if [ "$1" = update ]; then docker pull "$(_image)"; fi
-  docker run --rm --network mcnet --env-file .env \
+  docker run --rm --network "$network" --env-file .env \
     -e "MCNET_HOST_TIMEZONE=$(_timezone)" \
     -v "$PWD:/mcnet-host" -v "$PWD/data/whitelist:/whitelist" \
     -v /var/run/docker.sock:/var/run/docker.sock \
@@ -85,7 +99,8 @@ _refresh() {
     mv "$f.tmp" "$f"
   done
   mkdir -p config/gateway
-  curl -fsSL "$source_url/config/gateway/Caddyfile" -o config/gateway/Caddyfile
+  curl -fsSL "$source_url/config/gateway/Caddyfile" -o config/gateway/Caddyfile.tmp
+  mv config/gateway/Caddyfile.tmp config/gateway/Caddyfile
   chmod +x mcnet.sh
 }
 case "$CMD" in
