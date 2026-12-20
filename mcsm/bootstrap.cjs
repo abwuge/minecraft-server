@@ -123,8 +123,11 @@ function prepareMirrorAccess(root, daemonRoot, daemonId) {
   // 首次安装必须先初始化管理员，否则专用账号会关闭面板的安装入口。
   if (!fs.existsSync(users) || !fs.readdirSync(users).some(f => f.endsWith('.json'))) return false;
   const instances = path.join(daemonRoot, 'InstanceConfig');
-  const mirror = fs.readdirSync(instances).find(f => f.endsWith('.json') &&
-    read(path.join(instances, f)).nickname === 'mcnet-mirror');
+  const instanceFiles = fs.readdirSync(instances).filter(f => f.endsWith('.json'));
+  const mirror = instanceFiles.find(f => {
+    const c = read(path.join(instances, f));
+    return c.nickname === 'mcnet-mirror' && c.processType === 'docker' && c.tag?.includes('mcnet');
+  }) || instanceFiles.find(f => read(path.join(instances, f)).nickname === 'mcnet-mirror');
   if (!mirror) throw new Error('Mirror instance is not ready');
   const uuid = path.basename(mirror, '.json');
   const accountId = identifier('mirror-api');

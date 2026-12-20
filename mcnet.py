@@ -329,7 +329,11 @@ class Manager:
                 self.__init__(self.docker)
                 self.up(GAMES)
             elif command == 'whitelist' and args and args[0] in ('on', 'off'):
-                self.control('sync')
+                daemon = self.docker.inspect('mcnet-mcsm-daemon')
+                if daemon and daemon.get('State', {}).get('Running'):
+                    self.control('sync')
+                else:
+                    print('mcsm-daemon: 未运行，已跳过面板同步；下次启动时自动应用')
             return
         if any(s not in SERVICES for s in args): raise ValueError('未知服务')
         games = [s for s in (args or GAMES) if s in GAMES]

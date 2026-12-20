@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {prepareDaemon, prepareWeb, credentials, gameConfig, deploymentEnv} = require('../mcsm/bootstrap.cjs');
+const {managedService, selectManagedInstances, formatStatus} = require('../mcsm/control.cjs');
 test('control reads current deployment values instead of stale container environment', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcnet-env-'));
   const file = path.join(root, '.env');
@@ -137,4 +138,70 @@ test('mirror API account uses existing node and instance IDs without changing ad
     assert.equal(fs.readFileSync(path.join(users,'admin.json'),'utf8'), admin);
     assert.equal(JSON.parse(fs.readFileSync(path.join(web,'SystemConfig/config.json'))).enableApiKey, true);
   } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('control strictly requires mcnet- prefix and ignores custom same-named instances', () => {
+  const mk = (nickname, id, status = 3) => ({
+    instanceUuid: id,
+    status,
+    config: { nickname, processType: 'docker' },
+    info: { cpuUsage: 1.5, memoryUsage: 256 }
+  });
+  const overview = [
+    mk('main', 'custom-main', 0),
+    mk('proxy', 'custom-proxy', 0),
+    mk('mirror', 'custom-mirror', 0),
+    mk('create', 'custom-create', 0),
+    mk('mcnet-other', 'custom-mcnet-other', 0),
+    mk('mcnet-main', 'managed-main', 3),
+    mk('mcnet-mirror', 'managed-mirror', 0),
+    mk('mcnet-create', 'managed-create', 3),
+    mk('mcnet-proxy', 'managed-proxy', 3),
+  ];
+
+  assert.equal(managedService(mk('main', 'custom-main')), null);
+  assert.equal(managedService(mk('mcnet-other', 'custom-other')), null);
+  assert.equal(managedService(mk('mcnet-main', 'managed-main')), 'main');
+
+  const all = selectManagedInstances(overview);
+  assert.deepEqual(all.map(i => i.instanceUuid), [
+    'managed-main', 'managed-mirror', 'managed-create', 'managed-proxy'
+  ]);
+  assert.deepEqual(
+    formatStatus(selectManagedInstances(overview, ['main', 'proxy'])),
+    [
+      { service: 'main', id: 'managed-main', status: 3, processType: 'docker', cpu: 1.5, memory: 256 },
+      { service: 'proxy', id: 'managed-proxy', status: 3, processType: 'docker', cpu: 1.5, memory: 256 },
+    ]
+  );
+
+  // Only unprefixed custom instance present must not match as a managed instance
+  assert.throws(
+    () => selectManagedInstances([mk('main', 'custom-main')], ['main']),
+    /Managed instance is missing/
+  );
+});
+
+test('prepareMirrorAccess prefers managed mcnet-mirror over unmanaged custom instances', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcnet-mirror-prefix-'));
+  try {
+    const daemon = path.join(root, 'daemon'), web = path.join(root, 'web');
+    const instances = path.join(daemon, 'InstanceConfig');
+    fs.mkdirSync(instances, { recursive: true });
+    // Create custom unmanaged instances named 'mirror' and 'mcnet-mirror' that sort earlier alphabetically
+    fs.writeFileSync(path.join(instances, '000-custom-bare.json'), JSON.stringify({
+      nickname: 'mirror', processType: 'general', tag: []
+    }));
+    fs.writeFileSync(path.join(instances, '001-custom-prefixed.json'), JSON.stringify({
+      nickname: 'mcnet-mirror', processType: 'general', tag: []
+    }));
+    prepareDaemon(daemon, { MCNET_DATA_PATH: '/srv/mcnet/data' });
+    const users = path.join(web, 'User');
+    fs.mkdirSync(users, { recursive: true });
+    fs.writeFileSync(path.join(users, 'admin.json'), '{"userName":"owner","permission":10}');
+    assert.equal(prepareWeb(web, daemon), true);
+    const connection = JSON.parse(fs.readFileSync(path.join(web, 'mcnet-mirror/connection.json'), 'utf8'));
+    assert.notEqual(connection.uuid, '000-custom-bare');
+    assert.notEqual(connection.uuid, '001-custom-prefixed');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

@@ -57,8 +57,18 @@ function Manager {
     $tag = if ($values['IMAGE_TAG']) { $values['IMAGE_TAG'] } else { 'latest' }
     $image = if ($values['IMAGE_PROXY']) { $values['IMAGE_PROXY'] } else { "ghcr.io/$owner/mc-proxy:$tag" }
     $network = if ($values['MCNET_NETWORK']) { $values['MCNET_NETWORK'] } else { 'mcnet' }
-    & docker network inspect $network 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) { & docker network create $network | Out-Null }
+    $prevErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & docker network inspect $network 2>$null | Out-Null
+        $networkMissing = ($LASTEXITCODE -ne 0)
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+    if ($networkMissing) {
+        & docker network create $network | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Docker 网络创建失败: $network" }
+    }
     if ($args[0] -eq 'update') {
         & docker pull $image
         if ($LASTEXITCODE -ne 0) { throw '管理镜像拉取失败' }
@@ -128,7 +138,9 @@ switch ($Command) {
         }
     }
     'clean-data' {
-        if ((Read-Host '确认删除全部 data/？输入 YES') -eq 'YES') { Manager down; Remove-Item -Recurse -Force data }
+        if ((Read-Host '确认删除全部 data/？输入 YES') -ne 'YES') { exit 1 }
+        Manager down
+        if (Test-Path 'data') { Remove-Item -Recurse -Force 'data' }
     }
     default { throw "未知命令: $Command；运行 .\mcnet.ps1 help 查看帮助" }
 }

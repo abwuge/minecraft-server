@@ -571,5 +571,199 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 up_mgr.run('whitelist', ['sync'])
 
+    def test_whitelist_toggle_skips_panel_sync_when_daemon_stopped_and_syncs_when_running(self):
+        for state_name, daemon_info in (
+            ('missing', None),
+            ('stopped', {'State': {'Running': False, 'Status': 'exited'}}),
+        ):
+            for action in ('on', 'off'):
+                with self.subTest(daemon_state=state_name, action=action):
+                    class StoppedDaemonDocker:
+                        def inspect(self, name):
+                            self.inspected = name
+                            return daemon_info
+
+                    mgr = object.__new__(m.Manager)
+                    mgr.docker = StoppedDaemonDocker()
+                    runtime_calls = []
+                    control_calls = []
+                    mgr.runtime = lambda args: runtime_calls.append(args)
+                    mgr.control = lambda cmd, services=(): control_calls.append((cmd, services))
+
+                    stdout_buf = io.StringIO()
+                    with patch('sys.stdout', stdout_buf):
+                        mgr.run('whitelist', [action])
+
+                    self.assertEqual(runtime_calls, [['whitelist', action]])
+                    self.assertEqual(mgr.docker.inspected, 'mcnet-mcsm-daemon')
+                    self.assertEqual(control_calls, [])
+                    self.assertIn('已跳过面板同步', stdout_buf.getvalue())
+
+        for action in ('on', 'off'):
+            with self.subTest(daemon_state='running_ok', action=action):
+                class RunningDaemonDocker:
+                    def inspect(self, name):
+                        return {'State': {'Running': True, 'Status': 'running'}}
+
+                mgr = object.__new__(m.Manager)
+                mgr.docker = RunningDaemonDocker()
+                runtime_calls = []
+                control_calls = []
+                mgr.runtime = lambda args: runtime_calls.append(args)
+                mgr.control = lambda cmd, services=(): control_calls.append((cmd, services))
+
+                mgr.run('whitelist', [action])
+
+                self.assertEqual(runtime_calls, [['whitelist', action]])
+                self.assertEqual(control_calls, [('sync', ())])
+
+        with self.subTest(daemon_state='running_sync_error'):
+            class RunningDaemonDocker:
+                def inspect(self, name):
+                    return {'State': {'Running': True, 'Status': 'running'}}
+
+            mgr = object.__new__(m.Manager)
+            mgr.docker = RunningDaemonDocker()
+            mgr.runtime = lambda args: None
+            def failing_control(cmd, services=()):
+                raise m.DockerError(500, 'daemon exec failed')
+            mgr.control = failing_control
+
+            with self.assertRaisesRegex(m.DockerError, 'daemon exec failed'):
+                mgr.run('whitelist', ['on'])
+
+    def test_mcnet_ps1_ps51_network_check_create_error_and_clean_data(self):
+        ps1 = (ROOT / 'mcnet.ps1').read_text(encoding='utf-8')
+        # PS 5.1 safe network inspect: temporarily relax ErrorActionPreference inside try/finally
+        self.assertRegex(
+            ps1,
+            r"try\s*\{[^}]*\$ErrorActionPreference\s*=\s*'Continue'[^}]*& docker network inspect \$network 2>\$null \| Out-Null[^}]*\$LASTEXITCODE -ne 0[^}]*\}\s*finally\s*\{[^}]*\$ErrorActionPreference\s*=\s*\$prevErrorAction[^}]*\}",
+        )
+        # Network create checks $LASTEXITCODE and throws
+        self.assertRegex(
+            ps1,
+            r"& docker network create \$network \| Out-Null\s*if \(\$LASTEXITCODE -ne 0\)\s*\{\s*throw\s+",
+        )
+        # clean-data exits 1 when cancelled and checks Test-Path before Remove-Item
+        self.assertRegex(
+            ps1,
+            r"'clean-data'\s*\{[^}]*Read-Host[^}]*-ne 'YES'\)\s*\{\s*exit 1\s*\}[^}]*Manager down[^}]*if \(Test-Path 'data'\)\s*\{\s*Remove-Item -Recurse -Force 'data'\s*\}",
+        )
+
+    def test_mcnet_sh_refresh_cleans_stage_on_first_download_mv_failure_and_signal(self):
+        import signal
+        import time
+
+        valid_sha = 'b' * 40
+
+        with self.subTest('first file download failure cleans stage immediately'):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                work = Path(tmpdir)
+                shutil.copy2(ROOT / 'mcnet.sh', work / 'mcnet.sh')
+                (work / '.env.example').write_text('OLD_ENV\n')
+                bin_dir = work / 'bin'
+                bin_dir.mkdir()
+                fake_curl = bin_dir / 'curl'
+                fake_curl.write_text(
+                    '#!/usr/bin/env bash\n'
+                    'url=""; out=""\n'
+                    'while [ $# -gt 0 ]; do\n'
+                    '  case "$1" in\n'
+                    '    -o) out="$2"; shift 2 ;;\n'
+                    '    -*) shift ;;\n'
+                    '    *) url="$1"; shift ;;\n'
+                    '  esac\n'
+                    'done\n'
+                    f'if [[ "$url" == *"/commits/main" ]]; then printf \'{{"sha":"{valid_sha}"}}\'; exit 0; fi\n'
+                    'if [[ "$url" == *"/.env.example" ]]; then exit 22; fi\n'
+                    'printf "OK\\n" > "$out"\n'
+                )
+                fake_curl.chmod(0o755)
+                env = os.environ.copy()
+                env['PATH'] = f"{bin_dir}:{env.get('PATH', '')}"
+                proc = subprocess.run(['bash', str(work / 'mcnet.sh'), 'update'], cwd=work, env=env, capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual((work / '.env.example').read_text(), 'OLD_ENV\n')
+                self.assertEqual(list(work.glob('.mcnet-refresh.*')), [])
+
+        with self.subTest('mv failure cleans stage without leaving temp dir'):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                work = Path(tmpdir)
+                shutil.copy2(ROOT / 'mcnet.sh', work / 'mcnet.sh')
+                bin_dir = work / 'bin'
+                bin_dir.mkdir()
+                fake_curl = bin_dir / 'curl'
+                fake_curl.write_text(
+                    '#!/usr/bin/env bash\n'
+                    'url=""; out=""\n'
+                    'while [ $# -gt 0 ]; do\n'
+                    '  case "$1" in\n'
+                    '    -o) out="$2"; shift 2 ;;\n'
+                    '    -*) shift ;;\n'
+                    '    *) url="$1"; shift ;;\n'
+                    '  esac\n'
+                    'done\n'
+                    f'if [[ "$url" == *"/commits/main" ]]; then printf \'{{"sha":"{valid_sha}"}}\'; exit 0; fi\n'
+                    'printf "OK\\n" > "$out"\n'
+                )
+                fake_curl.chmod(0o755)
+                fake_mv = bin_dir / 'mv'
+                fake_mv.write_text('#!/usr/bin/env bash\nexit 1\n')
+                fake_mv.chmod(0o755)
+                env = os.environ.copy()
+                env['PATH'] = f"{bin_dir}:{env.get('PATH', '')}"
+                proc = subprocess.run(['bash', str(work / 'mcnet.sh'), 'update'], cwd=work, env=env, capture_output=True, text=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(list(work.glob('.mcnet-refresh.*')), [])
+
+        with self.subTest('SIGTERM during refresh cleans stage dir'):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                work = Path(tmpdir)
+                shutil.copy2(ROOT / 'mcnet.sh', work / 'mcnet.sh')
+                bin_dir = work / 'bin'
+                bin_dir.mkdir()
+                ready_file = work / 'download-started'
+                fake_curl = bin_dir / 'curl'
+                fake_curl.write_text(
+                    '#!/usr/bin/env bash\n'
+                    'url=""; out=""\n'
+                    'while [ $# -gt 0 ]; do\n'
+                    '  case "$1" in\n'
+                    '    -o) out="$2"; shift 2 ;;\n'
+                    '    -*) shift ;;\n'
+                    '    *) url="$1"; shift ;;\n'
+                    '  esac\n'
+                    'done\n'
+                    f'if [[ "$url" == *"/commits/main" ]]; then printf \'{{"sha":"{valid_sha}"}}\'; exit 0; fi\n'
+                    f'touch "{ready_file}"\n'
+                    'sleep 30\n'
+                )
+                fake_curl.chmod(0o755)
+                env = os.environ.copy()
+                env['PATH'] = f"{bin_dir}:{env.get('PATH', '')}"
+                with subprocess.Popen(
+                    ['bash', str(work / 'mcnet.sh'), 'update'],
+                    cwd=work,
+                    env=env,
+                    start_new_session=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as proc:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not ready_file.exists() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        self.assertTrue(ready_file.exists(), 'fake curl did not start downloading')
+                        self.assertEqual(len(list(work.glob('.mcnet-refresh.*'))), 1)
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=10)
+                    finally:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                            proc.wait(timeout=5)
+                    self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(list(work.glob('.mcnet-refresh.*')), [])
+
 
 if __name__ == '__main__': unittest.main()

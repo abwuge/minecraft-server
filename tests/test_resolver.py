@@ -260,6 +260,113 @@ class ResolverTests(unittest.TestCase):
         self.assertIsNotNone(m)
         ast.parse(m.group(1))
 
+    def test_github_release_plugin_without_mc_group_picks_newest_release(self):
+        plugin = {
+            'name': 'custom-velocity-plugin',
+            'source': 'github_release',
+            'repo': 'owner/custom-plugin',
+            'asset_re': r'^CustomPlugin-v[\d.]+\.jar$',
+        }
+        releases = [
+            {
+                'tag_name': 'v2.0.0-rc1',
+                'prerelease': False,
+                'draft': False,
+                'published_at': '2026-06-01T00:00:00Z',
+                'assets': [
+                    {'name': 'CustomPlugin-v2.0.0.jar', 'browser_download_url': 'https://example.com/rc.jar'},
+                ],
+            },
+            {
+                'tag_name': 'v1.1.0',
+                'prerelease': False,
+                'draft': False,
+                'published_at': '2026-04-01T00:00:00Z',
+                'assets': [
+                    {'name': 'CustomPlugin-v1.1.0.jar', 'browser_download_url': 'https://example.com/v1.1.0.jar'},
+                ],
+            },
+            {
+                'tag_name': 'v1.2.0',
+                'prerelease': False,
+                'draft': False,
+                'published_at': '2026-05-01T00:00:00Z',
+                'assets': [
+                    {'name': 'CustomPlugin-v1.2.0.jar', 'browser_download_url': 'https://example.com/v1.2.0.jar'},
+                ],
+            },
+        ]
+
+        with patch.object(r, 'PLUGINS', [plugin]), patch.object(r, 'http_get_json', return_value=releases):
+            lock = r.resolve_plugins()
+
+        self.assertEqual(lock['loader'], 'velocity')
+        self.assertEqual(len(lock['plugins']), 1)
+        self.assertEqual(lock['plugins'][0], {
+            'name': 'custom-velocity-plugin',
+            'filename': 'CustomPlugin-v1.2.0.jar',
+            'url': 'https://example.com/v1.2.0.jar',
+            'sha512': None,
+            'version': 'v1.2.0',
+        })
+
+    def test_github_release_mods_with_mc_group_and_empty_mc_guard(self):
+        self.assertFalse(r.is_release_mc(''))
+        mod_gh = {
+            'name': 'fabric-carpet',
+            'source': 'github_release',
+            'repo': 'gnembon/fabric-carpet',
+            'asset_re': r'^fabric-carpet-(?P<mc>\d+(?:\.\d+){1,2})\+v\d+\.jar$',
+            'fuzzy': True,
+        }
+        mod_mr = {
+            'name': 'fabric-api',
+            'source': 'modrinth',
+            'project': 'fabric-api',
+        }
+        gh_releases = [
+            {
+                'tag_name': '1.4.180',
+                'prerelease': False,
+                'draft': False,
+                'published_at': '2026-03-01T00:00:00Z',
+                'assets': [
+                    {'name': 'fabric-carpet-1.21.4+v250101.jar', 'browser_download_url': 'https://example.com/carpet-1.21.4.jar'},
+                    {'name': 'fabric-carpet-1.21+v250101.jar', 'browser_download_url': 'https://example.com/carpet-1.21.jar'},
+                ],
+            }
+        ]
+        mr_versions = [
+            {
+                'version_type': 'release',
+                'version_number': '0.115.0',
+                'date_published': '2026-03-02T00:00:00Z',
+                'game_versions': ['1.21.4', '1.21.5'],
+                'files': [{
+                    'primary': True,
+                    'filename': 'fabric-api-0.115.0.jar',
+                    'url': 'https://example.com/fapi.jar',
+                    'hashes': {'sha512': 'a' * 128},
+                }],
+            }
+        ]
+
+        def fake_get_json(url):
+            if 'api.github.com' in url:
+                return gh_releases
+            return mr_versions
+
+        with patch.object(r, 'MODS', [mod_gh, mod_mr]), patch.object(r, 'http_get_json', side_effect=fake_get_json):
+            per_mod, optional = r.collect(workers=2)
+            r.expand_fuzzy(per_mod)
+            mc = r.pick_mc(per_mod, optional, pin=None)
+            lock = r.build_lock(per_mod, optional, mc, fill_hash=False)
+
+        self.assertEqual(mc, '1.21.5')
+        by_name = {entry['name']: entry for entry in lock['mods']}
+        self.assertEqual(by_name['fabric-carpet']['filename'], 'fabric-carpet-1.21+v250101.jar')
+        self.assertEqual(by_name['fabric-api']['filename'], 'fabric-api-0.115.0.jar')
+
 
 if __name__ == '__main__':
     unittest.main()

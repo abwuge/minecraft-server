@@ -123,6 +123,8 @@ _BAD_SNIPPETS = ("snapshot", "pre", "-rc", "beta", "alpha")
 
 
 def is_release_mc(v: str) -> bool:
+    if not v:
+        return False
     lv = v.lower()
     if any(s in lv for s in _BAD_SNIPPETS):
         return False
@@ -215,7 +217,7 @@ def fetch_github(mod: dict) -> dict:
             m = pat.match(a["name"])
             if not m:
                 continue
-            mc = m.group("mc")
+            mc = m.groupdict().get("mc") or ""
             rec = {
                 "filename": a["name"],
                 "url": a["browser_download_url"],

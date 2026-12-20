@@ -94,27 +94,46 @@ _manager() {
     -v /var/run/docker.sock:/var/run/docker.sock \
     --entrypoint python3 "$(_image)" /mcnet-host/mcnet.py "$@"
 }
+_MCNET_REFRESH_STAGE=""
+_cleanup_refresh() {
+  local dir="${_MCNET_REFRESH_STAGE:-}"
+  _MCNET_REFRESH_STAGE=""
+  if [ -n "$dir" ]; then
+    rm -rf "$dir"
+  fi
+}
 _refresh() {
-  local revision source_url stage f
+  local revision source_url stage f status=0
+  local prev_exit prev_int prev_term
   revision=$(curl -fsSL https://api.github.com/repos/abwuge/minecraft-server/commits/main | python3 -c 'import json,re,sys; sha=str(json.load(sys.stdin).get("sha","")); sys.exit("[error] 无效的提交哈希") if not re.fullmatch(r"[0-9a-fA-F]{40}", sha) else print(sha)')
   [[ "$revision" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "[error] 无效的提交哈希: $revision" >&2; exit 1; }
   source_url="https://raw.githubusercontent.com/abwuge/minecraft-server/$revision"
+  prev_exit=$(trap -p EXIT)
+  prev_int=$(trap -p INT)
+  prev_term=$(trap -p TERM)
   stage=$(mktemp -d "${PWD}/.mcnet-refresh.XXXXXX")
-  mkdir -p "$stage/config/gateway"
-  if ! (
+  _MCNET_REFRESH_STAGE="$stage"
+  trap '_cleanup_refresh' EXIT
+  trap '_cleanup_refresh; trap - INT; kill -INT $$' INT
+  trap '_cleanup_refresh; trap - TERM; kill -TERM $$' TERM
+  _refresh_stage() {
+    mkdir -p "$stage/config/gateway" || return $?
     for f in .env.example mcnet.py mcnet.sh config/gateway/Caddyfile; do
-      curl -fsSL "$source_url/$f" -o "$stage/$f"
+      curl -fsSL "$source_url/$f" -o "$stage/$f" || return $?
     done
-  ); then
-    rm -rf "$stage"
-    return 1
-  fi
-  chmod +x "$stage/mcnet.sh"
-  mkdir -p config/gateway
-  for f in .env.example mcnet.py mcnet.sh config/gateway/Caddyfile; do
-    mv -f "$stage/$f" "$f"
-  done
-  rm -rf "$stage"
+    chmod +x "$stage/mcnet.sh" || return $?
+    mkdir -p config/gateway || return $?
+    for f in .env.example mcnet.py mcnet.sh config/gateway/Caddyfile; do
+      mv -f "$stage/$f" "$f" || return $?
+    done
+  }
+  _refresh_stage || status=$?
+  unset -f _refresh_stage
+  _cleanup_refresh
+  eval "${prev_exit:-trap - EXIT}"
+  eval "${prev_int:-trap - INT}"
+  eval "${prev_term:-trap - TERM}"
+  return "$status"
 }
 case "$CMD" in
   help)
