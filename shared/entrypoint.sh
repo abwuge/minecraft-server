@@ -16,26 +16,39 @@
 # `-Dfabric.addMods=`, so no copy / sync to the data volume is needed.
 set -euo pipefail
 
-DATA=/data
-SERVER=$DATA/server
-TPL=/opt/server/templates
-MCDR_TPL=/opt/server/mcdr-config.yml.tmpl
+DATA="${MCNET_DATA_DIR:-/data}"
+SERVER="$DATA/server"
+OPT_SERVER_DIR="${MCNET_OPT_SERVER_DIR:-/opt/server}"
+TPL="$OPT_SERVER_DIR/templates"
+MCDR_TPL="$OPT_SERVER_DIR/mcdr-config.yml.tmpl"
+RUNTIME_PY="${MCNET_RUNTIME_PY:-/opt/mcnet/runtime.py}"
 
 log() { echo "[entrypoint] $*"; }
+
+ensure_symlink() {
+  local target="$1" link="$2"
+  if [ -e "$link" ]; then
+    return 0
+  fi
+  if [ -L "$link" ]; then
+    rm -f "$link"
+  fi
+  ln -s "$target" "$link"
+}
 
 mkdir -p "$DATA/plugins" "$DATA/logs" "$SERVER/config" "$SERVER/mods"
 
 # ---------- 0. Baked MCDR plugins ----------
 shopt -s nullglob
 for link in "$DATA/plugins"/*; do
-  if [ -L "$link" ] && [[ $(readlink "$link") == /opt/server/mcdr-plugins/* ]]; then
+  if [ -L "$link" ] && [[ $(readlink "$link") == "$OPT_SERVER_DIR"/mcdr-plugins/* ]]; then
     rm "$link"
   fi
 done
-for plug in /opt/server/mcdr-plugins/*; do
+for plug in "$OPT_SERVER_DIR"/mcdr-plugins/*; do
   base=$(basename "$plug")
   link="$DATA/plugins/$base"
-  [ -e "$link" ] || ln -s "$plug" "$link"
+  ensure_symlink "$plug" "$link"
 done
 shopt -u nullglob
 
@@ -68,18 +81,18 @@ done
 shopt -u nullglob
 
 # ---------- 4. Fabric launcher symlink ----------
-python3 /opt/mcnet/runtime.py prepare-server
+python3 "$RUNTIME_PY" prepare-server
 
 # The launcher jar lives in the read-only base image; symlink it next to the
 # world so the java cwd resolution works without copying.
-LAUNCHER=$SERVER/fabric-server-launch.jar
-[ -e "$LAUNCHER" ] || ln -s /opt/server/fabric-server-launch.jar "$LAUNCHER"
+LAUNCHER="$SERVER/fabric-server-launch.jar"
+ensure_symlink "$OPT_SERVER_DIR/fabric-server-launch.jar" "$LAUNCHER"
 
 # Reuse the libraries (sponge-mixin, fabric-loader, log4j, ...) prefetched
 # into the base image so the server starts fully offline.
-[ -e "$SERVER/.fabric"   ] || ln -s /opt/server/.fabric   "$SERVER/.fabric"
-[ -e "$SERVER/libraries" ] || ln -s /opt/server/libraries "$SERVER/libraries"
-[ -e "$SERVER/versions"  ] || ln -s /opt/server/versions  "$SERVER/versions"
+ensure_symlink "$OPT_SERVER_DIR/.fabric"   "$SERVER/.fabric"
+ensure_symlink "$OPT_SERVER_DIR/libraries" "$SERVER/libraries"
+ensure_symlink "$OPT_SERVER_DIR/versions"  "$SERVER/versions"
 
 # ---------- 5. Launch via MCDR ----------
 cd "$DATA"

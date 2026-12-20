@@ -9,8 +9,30 @@ on:
       - 'config/**'
       - 'mcsm/**'
       - 'scripts/mcnet-runtime.py'
+      - 'mcnet.py'
+      - 'mcnet.sh'
+      - 'mcnet.ps1'
+      - 'install.sh'
+      - 'install.ps1'
       - 'tests/**'
       - '.github/workflows/build-images.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'base/**'
+      - 'packages.toml'
+      - 'proxy/**'
+      - 'shared/**'
+      - 'config/**'
+      - 'mcsm/**'
+      - 'scripts/**'
+      - 'mcnet.py'
+      - 'mcnet.sh'
+      - 'mcnet.ps1'
+      - 'install.sh'
+      - 'install.ps1'
+      - 'tests/**'
+      - '.github/workflows/**'
   workflow_dispatch:
   workflow_run:
     workflows: ["Build base image"]
@@ -22,8 +44,34 @@ permissions:
   actions: read
 
 jobs:
-  wait-for-base:
+  verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify runtime configuration and panel bootstrap
+        run: |
+          python3 -B -m unittest discover -s tests
+          node --test tests/mcsm.test.cjs
+          bash -n install.sh mcnet.sh proxy/entrypoint.sh shared/entrypoint.sh
+
+      - name: Check PowerShell syntax
+        shell: pwsh
+        run: |
+          foreach ($file in @('install.ps1', 'mcnet.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile("$PWD/$file", [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count) { $errors | Format-List; exit 1 }
+          }
+
+  wait-for-base:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
       - name: Wait for in-progress base image builds
         uses: actions/github-script@v7
@@ -61,8 +109,12 @@ jobs:
             }
 
   build:
-    needs: wait-for-base
+    if: github.event_name != 'pull_request'
+    needs: [verify, wait-for-base]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -84,22 +136,6 @@ jobs:
             dockerfile: mcsm/Dockerfile.daemon
     steps:
       - uses: actions/checkout@v4
-
-      - name: Verify runtime configuration and panel bootstrap
-        run: |
-          python3 -B -m unittest discover -s tests
-          node --test tests/mcsm.test.cjs
-          bash -n install.sh mcnet.sh proxy/entrypoint.sh shared/entrypoint.sh
-
-      - name: Check PowerShell syntax
-        shell: pwsh
-        run: |
-          foreach ($file in @('install.ps1', 'mcnet.ps1')) {
-            $tokens = $null
-            $errors = $null
-            [System.Management.Automation.Language.Parser]::ParseFile("$PWD/$file", [ref]$tokens, [ref]$errors) | Out-Null
-            if ($errors.Count) { $errors | Format-List; exit 1 }
-          }
 
       - name: Compute owner (lowercase)
         id: owner

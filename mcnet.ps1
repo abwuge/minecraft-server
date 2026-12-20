@@ -6,7 +6,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-$BaseUrl = 'https://raw.githubusercontent.com/abwuge/minecraft-server/main'
 function Init {
     $script:EnvText = if (Test-Path '.env') { [IO.File]::ReadAllText((Join-Path $PWD '.env')) } else { [IO.File]::ReadAllText((Join-Path $PWD '.env.example')) }
     function Read-Value($Key) {
@@ -68,15 +67,26 @@ function Manager {
     if ($LASTEXITCODE -ne 0) { throw "mcnet 执行失败 ($LASTEXITCODE)" }
 }
 function Refresh {
-    $revision = (Invoke-RestMethod 'https://api.github.com/repos/abwuge/minecraft-server/commits/main').sha
-    $sourceUrl = "https://raw.githubusercontent.com/abwuge/minecraft-server/$revision"
-    foreach($f in @('.env.example','mcnet.py','mcnet.ps1')) {
-        Invoke-WebRequest "$sourceUrl/$f" -OutFile "$f.tmp"
-        Move-Item -Force "$f.tmp" $f
+    $commit = Invoke-RestMethod 'https://api.github.com/repos/abwuge/minecraft-server/commits/main'
+    $revision = if ($null -ne $commit -and $commit.PSObject.Properties['sha']) { [string]$commit.sha } else { '' }
+    if ($revision -notmatch '^[0-9a-fA-F]{40}$') {
+        throw "无效的提交哈希: $revision"
     }
-    New-Item -ItemType Directory -Force 'config/gateway' | Out-Null
-    Invoke-WebRequest "$sourceUrl/config/gateway/Caddyfile" -OutFile 'config/gateway/Caddyfile.tmp'
-    Move-Item -Force 'config/gateway/Caddyfile.tmp' 'config/gateway/Caddyfile'
+    $sourceUrl = "https://raw.githubusercontent.com/abwuge/minecraft-server/$revision"
+    $stage = Join-Path $PWD ('.mcnet-refresh-' + [guid]::NewGuid().ToString('N'))
+    $files = @('.env.example', 'mcnet.py', 'mcnet.ps1', 'config/gateway/Caddyfile')
+    try {
+        New-Item -ItemType Directory -Force (Join-Path $stage 'config/gateway') | Out-Null
+        foreach ($f in $files) {
+            Invoke-WebRequest "$sourceUrl/$f" -OutFile (Join-Path $stage $f)
+        }
+        New-Item -ItemType Directory -Force 'config/gateway' | Out-Null
+        foreach ($f in $files) {
+            Move-Item -Force (Join-Path $stage $f) $f
+        }
+    } finally {
+        if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    }
 }
 switch ($Command) {
     'help' {
@@ -102,7 +112,21 @@ switch ($Command) {
         if ($Arguments.Count -ne 1) { throw '用法: console 服务' }
         & docker attach "mcnet-$($Arguments[0])"
     }
-    'update' { Refresh; Manager update @Arguments }
+    'update' {
+        if ($env:MCNET_SKIP_REFRESH -ne '1') {
+            Refresh
+            $prevSkip = $env:MCNET_SKIP_REFRESH
+            $env:MCNET_SKIP_REFRESH = '1'
+            try {
+                & (Join-Path $PSScriptRoot 'mcnet.ps1') update @Arguments
+            } finally {
+                if ($null -eq $prevSkip) { Remove-Item Env:MCNET_SKIP_REFRESH -ErrorAction SilentlyContinue }
+                else { $env:MCNET_SKIP_REFRESH = $prevSkip }
+            }
+        } else {
+            Manager update @Arguments
+        }
+    }
     'clean-data' {
         if ((Read-Host '确认删除全部 data/？输入 YES') -eq 'YES') { Manager down; Remove-Item -Recurse -Force data }
     }

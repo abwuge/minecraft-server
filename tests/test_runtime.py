@@ -1,10 +1,12 @@
 import importlib.util
+import io
 import json
 import os
 import re
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 import uuid
 import zipfile
@@ -191,5 +193,119 @@ class RuntimeTests(unittest.TestCase):
         for s in r.SERVICES:
             self.assertIn('white-list=false',(r.HOST/'data'/s/'server/server.properties').read_text())
         self.assertIn('WHITE_LIST=false',(r.HOST/'.env').read_text())
+
+    def test_offline_console_whitelist_add_resolves_online_uuid_on_mode_online(self):
+        os.environ['ONLINE_MODE'] = 'false'
+        off_id = r.offline_uuid('Steve')
+        mojang_id = uuid.uuid4()
+        r.SHARED.mkdir(parents=True, exist_ok=True)
+        (r.SHARED / 'whitelist.json').write_text(json.dumps([{'uuid': off_id, 'name': 'Steve'}]))
+        with patch.object(r, 'reload_servers'):
+            r.whitelist('sync')
+        players = json.loads((r.SHARED / 'players.json').read_text())
+        self.assertEqual(len(players), 1)
+        self.assertEqual(players[0]['platform'], 'java')
+        self.assertNotIn('online_uuid', players[0])
+
+        with patch.object(r, 'get_json', return_value={'id': mojang_id.hex, 'name': 'Steve'}) as fetch:
+            r.mode('online')
+        fetch.assert_called_once_with('https://api.mojang.com/users/profiles/minecraft/Steve')
+        rendered = json.loads((r.SHARED / 'whitelist.json').read_text())
+        self.assertEqual(rendered, [{'uuid': str(mojang_id), 'name': 'Steve'}])
+        players = json.loads((r.SHARED / 'players.json').read_text())
+        self.assertEqual(players[0]['online_uuid'], str(mojang_id))
+
+    def test_direct_mode_online_imports_offline_whitelist_and_heals_legacy_online_uuid(self):
+        os.environ['ONLINE_MODE'] = 'false'
+        r.SHARED.mkdir(parents=True, exist_ok=True)
+        alex_off = r.offline_uuid('Alex')
+        legacy_off = r.offline_uuid('LegacyUser')
+        alex_online = uuid.uuid4()
+        legacy_online = uuid.uuid4()
+        # LegacyUser has corrupted online_uuid == offline_uuid; Alex only exists in whitelist.json
+        (r.SHARED / 'players.json').write_text(json.dumps([
+            {'platform': 'java', 'name': 'LegacyUser', 'uuid': legacy_off, 'online_uuid': legacy_off}
+        ]))
+        (r.SHARED / 'whitelist.json').write_text(json.dumps([
+            {'uuid': legacy_off, 'name': 'LegacyUser'},
+            {'uuid': alex_off, 'name': 'Alex'},
+        ]))
+
+        def fake_get_json(url, missing=False):
+            if url.endswith('/LegacyUser'):
+                return {'id': legacy_online.hex, 'name': 'LegacyUser'}
+            if url.endswith('/Alex'):
+                return {'id': alex_online.hex, 'name': 'Alex'}
+            raise AssertionError(f'unexpected url: {url}')
+
+        with patch.object(r, 'get_json', side_effect=fake_get_json):
+            r.mode('online')
+        rendered = {e['name']: e['uuid'] for e in json.loads((r.SHARED / 'whitelist.json').read_text())}
+        self.assertEqual(rendered, {'LegacyUser': str(legacy_online), 'Alex': str(alex_online)})
+
+    def test_import_entries_deduplicates_offline_and_online_uuids_for_same_player(self):
+        off_id = r.offline_uuid('Alice')
+        online_id = str(uuid.uuid4())
+        for order in (
+            [{'uuid': off_id, 'name': 'Alice'}, {'uuid': online_id, 'name': 'Alice'}],
+            [{'uuid': online_id, 'name': 'Alice'}, {'uuid': off_id, 'name': 'Alice'}],
+        ):
+            players = []
+            r.import_entries(players, order)
+            self.assertEqual(len(players), 1)
+            self.assertEqual(players[0]['online_uuid'], online_id)
+
+    def test_get_json_retries_transient_errors_and_skips_client_4xx(self):
+        class FakeResponse(io.BytesIO):
+            def __init__(self, body, status=200):
+                super().__init__(body)
+                self.status = status
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close(); return False
+
+        url = 'https://api.geysermc.org/v2/link/bedrock/12345'
+        responses = [
+            urllib.error.HTTPError(url, 503, 'Service Unavailable', {}, None),
+            urllib.error.HTTPError(url, 429, 'Too Many Requests', {}, None),
+            TimeoutError('timed out'),
+            FakeResponse(b'{"java_id":"00000000-0000-0000-0000-000000000001","java_name":"Demo"}'),
+        ]
+        sleeps = []
+
+        def fake_urlopen(req, timeout=20):
+            nxt = responses.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        with patch.object(r.urllib.request, 'urlopen', side_effect=fake_urlopen), \
+                patch.object(r.time, 'sleep', side_effect=sleeps.append):
+            data = r.get_json(url)
+        self.assertEqual(data['java_name'], 'Demo')
+        self.assertEqual(sleeps, [1, 2, 4])
+
+        # Non-transient 404 fails immediately without retry
+        calls = 0
+        def always_404(req, timeout=20):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+
+        with patch.object(r.urllib.request, 'urlopen', side_effect=always_404), \
+                patch.object(r.time, 'sleep') as sleep_mock:
+            with self.assertRaises(RuntimeError):
+                r.get_json(url, missing=False)
+            self.assertEqual(calls, 1)
+            self.assertIsNone(r.get_json(url, missing=True))
+            self.assertEqual(calls, 2)
+            sleep_mock.assert_not_called()
+
+        # Exhausted transient errors raise RuntimeError
+        sleeps.clear()
+        with patch.object(r.urllib.request, 'urlopen', side_effect=TimeoutError('down')), \
+                patch.object(r.time, 'sleep', side_effect=sleeps.append):
+            with self.assertRaises(RuntimeError):
+                r.get_json(url, attempts=3)
+        self.assertEqual(sleeps, [1, 2])
 
 if __name__ == '__main__': unittest.main()

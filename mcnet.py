@@ -60,12 +60,12 @@ class Docker:
     def stop(self, name):
         info = self.inspect(name)
         if info and info['State']['Running']:
-            try: self.request('POST', '/containers/' + name + '/stop?t=60')
+            try: self.request('POST', '/containers/' + quote(name, safe='') + '/stop?t=60')
             except DockerError as error:
                 if error.status not in (304, 404): raise
 
     def remove(self, name):
-        try: self.request('DELETE', '/containers/' + name)
+        try: self.request('DELETE', '/containers/' + quote(name, safe=''))
         except DockerError as error:
             if error.status != 404:
                 info = self.inspect(name)
@@ -82,12 +82,13 @@ class Docker:
         return self.request('GET', '/images/' + quote(image, safe='') + '/json')['Id']
 
     def execute(self, name, command):
-        result = self.request('POST', '/containers/' + name + '/exec', {
+        result = self.request('POST', '/containers/' + quote(name, safe='') + '/exec', {
             'Cmd': command, 'AttachStdout': True, 'AttachStderr': True})
-        output = self.request('POST', '/exec/' + result['Id'] + '/start',
+        exec_id = quote(result['Id'], safe='')
+        output = self.request('POST', '/exec/' + exec_id + '/start',
                               {'Detach': False, 'Tty': False}, raw=True)
         text = demux(output).decode(errors='replace')
-        status = self.request('GET', '/exec/' + result['Id'] + '/json')['ExitCode']
+        status = self.request('GET', '/exec/' + exec_id + '/json')['ExitCode']
         if status: raise RuntimeError(text.strip() or 'Container command failed')
         return text
 
@@ -183,7 +184,7 @@ class Manager:
 
     def ensure_network(self):
         name = self.env['MCNET_NETWORK']
-        try: self.docker.request('GET', '/networks/' + name)
+        try: self.docker.request('GET', '/networks/' + quote(name, safe=''))
         except DockerError as error:
             if error.status != 404: raise
             self.docker.request('POST', '/networks/create', {'Name': name, 'Driver': 'bridge'})
@@ -239,9 +240,9 @@ class Manager:
             self.docker.stop(name); self.docker.remove(name); existing = None
         if not existing:
             spec['Labels'] = {'mcnet.config': digest, 'mcnet.service': service}
-            self.docker.request('POST', '/containers/create?name=' + name, spec)
+            self.docker.request('POST', '/containers/create?' + urlencode({'name': name}), spec)
         if not existing or not existing['State']['Running']:
-            self.docker.request('POST', '/containers/' + name + '/start')
+            self.docker.request('POST', '/containers/' + quote(name, safe='') + '/start')
 
     def stop_game(self, service):
         name = 'mcnet-' + service
@@ -299,7 +300,11 @@ class Manager:
             if game_changed(info, configurations[service], self.docker.image_id(image(self.env, service))):
                 self.stop_game(service)
             self.start_game(service)
-        if all(self.docker.inspect('mcnet-' + s) for s in GAMES[:3]): self.runtime(['whitelist', 'sync'])
+        if all(self.docker.inspect('mcnet-' + s) for s in GAMES[:3]):
+            try:
+                self.runtime(['whitelist', 'sync'])
+            except (subprocess.CalledProcessError, RuntimeError, OSError) as error:
+                print(f'[warn] 白名单同步失败（{error}），已保留现有白名单；可稍后执行 whitelist sync', file=sys.stderr)
         # 旧 Compose 文件不再是服务配置入口。
         (ROOT / 'compose.yaml').unlink(missing_ok=True)
         self.status()
@@ -333,7 +338,7 @@ class Manager:
             for service in games: self.stop_game(service); self.start_game(service)
             for service in args:
                 if service in (*PANELS, 'gateway'):
-                    self.docker.request('POST', '/containers/mcnet-' + service + '/restart?t=30')
+                    self.docker.request('POST', '/containers/' + quote('mcnet-' + service, safe='') + '/restart?t=30')
             self.status()
         elif command == 'down':
             for service in (*reversed(GAMES), 'gateway', 'mcsm-web', 'mcsm-daemon'):

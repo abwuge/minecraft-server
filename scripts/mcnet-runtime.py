@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import re
 import socket
 import struct
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -126,9 +128,23 @@ def import_entries(players, entries):
         if identity in known:
             continue
         bedrock = entry['name'].startswith('.') or identity.startswith('00000000-0000-0000-')
-        record = {'platform': 'bedrock' if bedrock else 'java', 'name': entry['name'], 'uuid': identity}
         if not bedrock:
-            record['online_uuid'] = identity
+            off = offline_uuid(entry['name'])
+            if identity != off:
+                existing = next((p for p in players if p['platform'] == 'java'
+                                 and p['name'].lower() == entry['name'].lower()
+                                 and not p.get('online_uuid')), None)
+                if existing:
+                    existing['online_uuid'] = identity
+                    existing['uuid'] = identity
+                    known.add(identity)
+                    continue
+            record = {'platform': 'java', 'name': entry['name'], 'uuid': identity}
+            if identity != off:
+                record['online_uuid'] = identity
+            known.add(off)
+        else:
+            record = {'platform': 'bedrock', 'name': entry['name'], 'uuid': identity}
         players.append(record)
         known.add(identity)
 
@@ -137,7 +153,11 @@ def render_whitelist(players, online):
     result = {}
     for player in players:
         if player['platform'] == 'java':
-            identity = player.get('online_uuid') if online else offline_uuid(player['name'])
+            online_id = player.get('online_uuid')
+            if online_id == offline_uuid(player['name']):
+                online_id = None
+                player.pop('online_uuid', None)
+            identity = online_id if online else offline_uuid(player['name'])
             if not identity:
                 profile = get_json('https://api.mojang.com/users/profiles/minecraft/' +
                                    urllib.parse.quote(player['name'], safe=''))
@@ -235,17 +255,41 @@ def prepare_server():
     prepare_mirror()
 
 
-def get_json(url, missing=False):
-    try:
-        request = urllib.request.Request(url, headers={'User-Agent': 'mcnet/1.0', 'Accept': 'application/json'})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            if missing and response.status == 204:
+RETRYABLE_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    urllib.error.URLError,
+    http.client.HTTPException,
+)
+HTTP_ATTEMPTS = 4
+
+
+def get_json(url, missing=False, attempts=HTTP_ATTEMPTS):
+    request = urllib.request.Request(url, headers={'User-Agent': 'mcnet/1.0', 'Accept': 'application/json'})
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                if missing and response.status == 204:
+                    return None
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            code = error.code
+            error.close()
+            if missing and code in (204, 404):
                 return None
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        if missing and error.code in (204, 404):
-            return None
-        raise RuntimeError(f'身份查询失败（HTTP {error.code}），白名单未改动') from None
+            if (code in (408, 429) or code >= 500) and attempt < attempts - 1:
+                delay = 2 ** attempt
+                print(f'[retry] 身份查询失败（HTTP {code}），{delay}s 后重试', file=sys.stderr)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f'身份查询失败（HTTP {code}），白名单未改动') from None
+        except RETRYABLE_ERRORS as error:
+            if attempt < attempts - 1:
+                delay = 2 ** attempt
+                print(f'[retry] 身份查询失败（{error}），{delay}s 后重试', file=sys.stderr)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f'身份查询失败（{error}），白名单未改动') from None
 
 
 def lookup_player(platform, name, xuid=None):
@@ -382,6 +426,9 @@ def mode(value):
     online = value == 'online'
     with whitelist_lock():
         players = load_players()
+        path = SHARED / 'whitelist.json'
+        if path.exists():
+            import_entries(players, json.loads(path.read_text()))
         save_players(players, online)
         update_env({'ONLINE_MODE': str(online).lower(), 'WHITE_LIST': str(online).lower()})
     print('认证模式: ' + value + '；白名单默认' + ('开启' if online else '关闭'))

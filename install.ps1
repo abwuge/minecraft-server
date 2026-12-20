@@ -2,18 +2,35 @@
 param([string]$InstallDir = '.')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$BaseUrl = 'https://raw.githubusercontent.com/abwuge/minecraft-server/main'
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw '请先安装 Docker Desktop' }
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 Set-Location $InstallDir
-$revision = (Invoke-RestMethod 'https://api.github.com/repos/abwuge/minecraft-server/commits/main').sha
-$BaseUrl = "https://raw.githubusercontent.com/abwuge/minecraft-server/$revision"
-foreach ($file in @('.env.example','mcnet.ps1','mcnet.py')) {
-    Invoke-WebRequest "$BaseUrl/$file" -OutFile "$file.tmp"
-    Move-Item -Force "$file.tmp" $file
+$commit = Invoke-RestMethod 'https://api.github.com/repos/abwuge/minecraft-server/commits/main'
+$revision = if ($null -ne $commit -and $commit.PSObject.Properties['sha']) { [string]$commit.sha } else { '' }
+if ($revision -notmatch '^[0-9a-fA-F]{40}$') {
+    throw "无效的提交哈希: $revision"
 }
-New-Item -ItemType Directory -Force 'config/gateway' | Out-Null
-Invoke-WebRequest "$BaseUrl/config/gateway/Caddyfile" -OutFile 'config/gateway/Caddyfile.tmp'
-Move-Item -Force 'config/gateway/Caddyfile.tmp' 'config/gateway/Caddyfile'
-.\mcnet.ps1 update
+$sourceUrl = "https://raw.githubusercontent.com/abwuge/minecraft-server/$revision"
+$stage = Join-Path $PWD ('.mcnet-install-' + [guid]::NewGuid().ToString('N'))
+$files = @('.env.example', 'mcnet.ps1', 'mcnet.py', 'config/gateway/Caddyfile')
+try {
+    New-Item -ItemType Directory -Force (Join-Path $stage 'config/gateway') | Out-Null
+    foreach ($file in $files) {
+        Invoke-WebRequest "$sourceUrl/$file" -OutFile (Join-Path $stage $file)
+    }
+    New-Item -ItemType Directory -Force 'config/gateway' | Out-Null
+    foreach ($file in $files) {
+        Move-Item -Force (Join-Path $stage $file) $file
+    }
+} finally {
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+}
+$prevSkip = $env:MCNET_SKIP_REFRESH
+$env:MCNET_SKIP_REFRESH = '1'
+try {
+    .\mcnet.ps1 update
+} finally {
+    if ($null -eq $prevSkip) { Remove-Item Env:MCNET_SKIP_REFRESH -ErrorAction SilentlyContinue }
+    else { $env:MCNET_SKIP_REFRESH = $prevSkip }
+}
 Write-Host "[install] 已就绪: $PWD"

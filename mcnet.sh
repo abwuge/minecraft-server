@@ -2,7 +2,6 @@
 # Minecraft 群组服管理脚本 (Linux / macOS / WSL2)
 set -euo pipefail
 cd "$(dirname "$0")"
-BASE_URL="https://raw.githubusercontent.com/abwuge/minecraft-server/main"
 CMD="${1:-help}"
 [ "$#" -eq 0 ] || shift
 
@@ -43,7 +42,12 @@ PY
 _image() {
   python3 - <<'PYIMAGE'
 from pathlib import Path
-values = dict(line.split('=', 1) for line in Path('.env').read_text().splitlines() if '=' in line and not line.startswith('#'))
+values = {}
+for line in Path('.env').read_text().splitlines():
+    s = line.strip()
+    if s and not s.startswith('#') and '=' in s:
+        k, v = s.split('=', 1)
+        values[k.strip()] = v.strip()
 print(values.get('IMAGE_PROXY') or f"ghcr.io/{values.get('GHCR_OWNER') or 'abwuge'}/mc-proxy:{values.get('IMAGE_TAG') or 'latest'}")
 PYIMAGE
 }
@@ -91,17 +95,26 @@ _manager() {
     --entrypoint python3 "$(_image)" /mcnet-host/mcnet.py "$@"
 }
 _refresh() {
-  local revision source_url
-  revision=$(curl -fsSL https://api.github.com/repos/abwuge/minecraft-server/commits/main | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+  local revision source_url stage f
+  revision=$(curl -fsSL https://api.github.com/repos/abwuge/minecraft-server/commits/main | python3 -c 'import json,re,sys; sha=str(json.load(sys.stdin).get("sha","")); sys.exit("[error] 无效的提交哈希") if not re.fullmatch(r"[0-9a-fA-F]{40}", sha) else print(sha)')
+  [[ "$revision" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "[error] 无效的提交哈希: $revision" >&2; exit 1; }
   source_url="https://raw.githubusercontent.com/abwuge/minecraft-server/$revision"
-  for f in .env.example mcnet.py mcnet.sh; do
-    curl -fsSL "$source_url/$f" -o "$f.tmp"
-    mv "$f.tmp" "$f"
-  done
+  stage=$(mktemp -d "${PWD}/.mcnet-refresh.XXXXXX")
+  mkdir -p "$stage/config/gateway"
+  if ! (
+    for f in .env.example mcnet.py mcnet.sh config/gateway/Caddyfile; do
+      curl -fsSL "$source_url/$f" -o "$stage/$f"
+    done
+  ); then
+    rm -rf "$stage"
+    return 1
+  fi
+  chmod +x "$stage/mcnet.sh"
   mkdir -p config/gateway
-  curl -fsSL "$source_url/config/gateway/Caddyfile" -o config/gateway/Caddyfile.tmp
-  mv config/gateway/Caddyfile.tmp config/gateway/Caddyfile
-  chmod +x mcnet.sh
+  for f in .env.example mcnet.py mcnet.sh config/gateway/Caddyfile; do
+    mv -f "$stage/$f" "$f"
+  done
+  rm -rf "$stage"
 }
 case "$CMD" in
   help)
@@ -123,7 +136,13 @@ EOF
     ;;
   init) _init ;;
   up|down|restart|ps|mode|whitelist) _manager "$CMD" "$@" ;;
-  update) _refresh; _manager update "$@" ;;
+  update)
+    if [ "${MCNET_SKIP_REFRESH:-0}" != 1 ]; then
+      _refresh
+      MCNET_SKIP_REFRESH=1 exec bash ./mcnet.sh update "$@"
+    fi
+    _manager update "$@"
+    ;;
   logs) docker logs -f --tail=200 "mcnet-${1:-proxy}" ;;
   console)
     [ "$#" -eq 1 ] || { echo '用法: console 服务' >&2; exit 1; }
