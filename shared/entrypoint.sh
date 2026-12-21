@@ -36,6 +36,25 @@ ensure_symlink() {
   ln -s "$target" "$link"
 }
 
+render_template() {
+  local tpl="$1" out="$2" vars="$3" mode="${4:-}"
+  local dir base tmp
+  dir=$(dirname "$out")
+  base=$(basename "$out")
+  tmp="$dir/.${base}.tmp.$$"
+  (
+    trap 'rm -f "$tmp"' EXIT
+    if [ "$mode" = "600" ]; then
+      umask 077
+    fi
+    envsubst "$vars" < "$tpl" > "$tmp"
+    if [ "$mode" = "600" ]; then
+      chmod 600 "$tmp"
+    fi
+    mv -f "$tmp" "$out"
+  )
+}
+
 mkdir -p "$DATA/plugins" "$DATA/logs" "$SERVER/config" "$SERVER/mods"
 
 # ---------- 0. Baked MCDR plugins ----------
@@ -58,7 +77,7 @@ echo "eula=true" > "$SERVER/eula.txt"
 # ---------- 2. MCDR config (render once, preserve user edits) ----------
 if [ ! -f "$DATA/config.yml" ]; then
   log "render MCDR config.yml"
-  envsubst < "$MCDR_TPL" > "$DATA/config.yml"
+  render_template "$MCDR_TPL" "$DATA/config.yml" '${XMS} ${XMX}'
 fi
 
 # ---------- 3. Per-subserver templates ----------
@@ -68,14 +87,26 @@ fi
 shopt -s nullglob
 for tpl in "$TPL"/*.tmpl; do
   base=$(basename "$tpl" .tmpl)
+  mode=""
   case "$base" in
-    server.properties)     out="$SERVER/server.properties" ;;
-    fabricproxy-lite.toml) out="$SERVER/config/FabricProxy-Lite.toml" ;;
-    *)                     out="$SERVER/$base" ;;
+    server.properties)
+      out="$SERVER/server.properties"
+      vars='${MOTD_SERVER} ${RCON_PASSWORD}'
+      mode="600"
+      ;;
+    fabricproxy-lite.toml)
+      out="$SERVER/config/FabricProxy-Lite.toml"
+      vars='${VELOCITY_FORWARDING_SECRET}'
+      mode="600"
+      ;;
+    *)
+      out="$SERVER/$base"
+      vars='${SERVER_NAME} ${MOTD_SERVER} ${XMS} ${XMX}'
+      ;;
   esac
   if [ ! -e "$out" ]; then
     log "render $base -> $out"
-    envsubst < "$tpl" > "$out"
+    render_template "$tpl" "$out" "$vars" "$mode"
   fi
 done
 shopt -u nullglob

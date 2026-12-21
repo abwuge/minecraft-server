@@ -35,6 +35,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -77,6 +78,55 @@ RETRYABLE_ERRORS = (
     http.client.HTTPException,
 )
 HTTP_ATTEMPTS = 5
+MAX_RATE_LIMIT_DELAY = 60
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_UNSTABLE_TAG_SNIPPETS = ("beta", "alpha", "rc", "snapshot")
+
+
+def _get_header(headers, name: str) -> str | None:
+    if not headers:
+        return None
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if k.lower() == target:
+                return str(v)
+    return None
+
+
+def _is_github_rate_limit(error: urllib.error.HTTPError) -> bool:
+    if error.code != 403:
+        return False
+    remaining = _get_header(error.headers, "X-RateLimit-Remaining")
+    if remaining is not None and remaining.strip() == "0":
+        return True
+    retry_after = _get_header(error.headers, "Retry-After")
+    if retry_after is not None and retry_after.strip():
+        return True
+    return False
+
+
+def _retry_delay(error: Exception, attempt: int) -> float:
+    default_delay = 2 ** (attempt + 1)
+    if not isinstance(error, urllib.error.HTTPError):
+        return default_delay
+    retry_after = _get_header(error.headers, "Retry-After")
+    if retry_after is not None:
+        try:
+            secs = float(retry_after.strip())
+            if secs > 0:
+                return min(secs, MAX_RATE_LIMIT_DELAY)
+        except ValueError:
+            pass
+    reset = _get_header(error.headers, "X-RateLimit-Reset")
+    if reset is not None and (error.code == 429 or _is_github_rate_limit(error)):
+        try:
+            wait = float(reset.strip()) - time.time()
+            if wait > 0:
+                return min(max(1.0, wait), MAX_RATE_LIMIT_DELAY)
+        except ValueError:
+            pass
+    return default_delay
 
 
 def _retry_http(label: str, fn, attempts: int = HTTP_ATTEMPTS):
@@ -87,20 +137,77 @@ def _retry_http(label: str, fn, attempts: int = HTTP_ATTEMPTS):
             if (
                 isinstance(error, urllib.error.HTTPError)
                 and error.code not in (408, 429)
+                and not _is_github_rate_limit(error)
                 and error.code < 500
             ):
                 raise
             if attempt == attempts - 1:
                 raise
+            delay = _retry_delay(error, attempt)
             if isinstance(error, urllib.error.HTTPError):
                 error.close()
-            delay = 2 ** (attempt + 1)
             log(f"[retry] {label} failed ({error}), retrying in {delay}s")
             time.sleep(delay)
 
 
+def _validate_https_url(url: object) -> str:
+    if not isinstance(url, str) or not url or any(c in url for c in ("\r", "\n", "\x00")):
+        raise ValueError(f"invalid download url: {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"download url must use https://: {url!r}")
+    return url
+
+
+def _validate_filename(filename: object) -> str:
+    if not isinstance(filename, str) or not filename or filename in (".", ".."):
+        raise ValueError(f"invalid package filename: {filename!r}")
+    if "\x00" in filename or "/" in filename or "\\" in filename:
+        raise ValueError(f"invalid package filename: {filename!r}")
+    if os.path.isabs(filename) or os.path.basename(filename) != filename:
+        raise ValueError(f"invalid package filename: {filename!r}")
+    if len(filename) >= 2 and filename[1] == ":" and filename[0].isalpha():
+        raise ValueError(f"invalid package filename: {filename!r}")
+    return filename
+
+
+def _extract_github_sha256(asset: dict) -> str | None:
+    digest = asset.get("digest")
+    if not isinstance(digest, str):
+        return None
+    digest = digest.strip()
+    if not digest:
+        return None
+    prefix, sep, value = digest.partition(":")
+    if sep != ":" or prefix.lower() != "sha256":
+        return None
+    value = value.strip().lower()
+    if not _SHA256_RE.fullmatch(value):
+        raise ValueError(f"invalid sha256 digest for GitHub asset {asset.get('name')!r}: {digest!r}")
+    return value
+
+
+def _is_stable_github_release(release: dict, *, allow_prerelease: bool = False) -> bool:
+    if release.get("draft"):
+        return False
+    if allow_prerelease:
+        return True
+    if release.get("prerelease"):
+        return False
+    tag = (release.get("tag_name") or "").lower()
+    if any(s in tag for s in _UNSTABLE_TAG_SNIPPETS):
+        return False
+    return True
+
+
 def http_get_json(url: str):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    headers = {"User-Agent": UA, "Accept": "application/json"}
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() == "api.github.com":
+        token = (os.environ.get("GITHUB_TOKEN") or "").strip() or (os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
 
     def _fetch():
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -135,6 +242,7 @@ def is_release_mc(v: str) -> bool:
 
 
 def stream_sha512(url: str) -> str:
+    url = _validate_https_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": UA})
 
     def _fetch() -> str:
@@ -208,11 +316,9 @@ def fetch_github(mod: dict) -> dict:
     releases = http_get_json(url)
     out: dict = {}
     for r in releases:
-        if r.get("prerelease") or r.get("draft"):
+        if not _is_stable_github_release(r):
             continue
         tag = r.get("tag_name", "")
-        if any(s in tag.lower() for s in ("beta", "alpha", "rc", "snapshot")):
-            continue
         for a in r.get("assets", []):
             m = pat.match(a["name"])
             if not m:
@@ -223,8 +329,11 @@ def fetch_github(mod: dict) -> dict:
                 "url": a["browser_download_url"],
                 "sha512": None,  # filled later via stream_sha512 if needed
                 "version": tag,
-                "_date": r["published_at"],
+                "_date": r.get("published_at") or "",
             }
+            sha256 = _extract_github_sha256(a)
+            if sha256:
+                rec["_sha256"] = sha256
             cur = out.get(mc)
             if not cur or rec["_date"] > cur["_date"]:
                 out[mc] = rec
@@ -296,6 +405,11 @@ def fetch_geysermc(project: str, artifact: str = "velocity") -> dict:
         )
     name = downloads[artifact]["name"]
     sha256 = downloads[artifact].get("sha256")  # API returns sha256, not sha512
+    if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256.strip()):
+        raise RuntimeError(
+            f"geysermc project {project!r} artifact {artifact!r} missing valid sha256: {sha256!r}"
+        )
+    sha256 = sha256.strip().lower()
     url = f"{base}/versions/{version}/builds/{build}/downloads/{artifact}"
     return {
         "filename": name,
@@ -355,24 +469,37 @@ def resolve_mcdr_plugins() -> dict:
         if p["source"] == "github_release":
             repo = p["repo"]
             pat = re.compile(p["asset_re"])
-            if p.get("tag"):
+            pinned = bool(p.get("tag"))
+            if pinned:
                 tag = urllib.parse.quote(p["tag"], safe="")
                 releases = [http_get_json(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")]
             else:
-                releases = http_get_json(f"https://api.github.com/repos/{repo}/releases?per_page=10")
+                releases = http_get_json(f"https://api.github.com/repos/{repo}/releases?per_page=30")
+            best = None
             for r in releases:
-                if r.get("prerelease") or r.get("draft"):
+                if not _is_stable_github_release(r, allow_prerelease=pinned):
                     continue
+                published_at = r.get("published_at") or ""
                 for a in r.get("assets", []):
-                    if pat.match(a["name"]):
-                        return {
-                            "name":     p["name"],
-                            "filename": a["name"],
-                            "url":      a["browser_download_url"],
-                            "sha512":   None,
-                            "version":  r["tag_name"],
-                        }
-            raise SystemExit(f"no matching asset for mcdr plugin {p['name']}")
+                    if not pat.match(a["name"]):
+                        continue
+                    cand = {
+                        "name":     p["name"],
+                        "filename": a["name"],
+                        "url":      a["browser_download_url"],
+                        "sha512":   None,
+                        "version":  r["tag_name"],
+                        "_date":    published_at,
+                    }
+                    sha256 = _extract_github_sha256(a)
+                    if sha256:
+                        cand["_sha256"] = sha256
+                    if best is None or cand["_date"] > best["_date"]:
+                        best = cand
+            if best is None:
+                raise SystemExit(f"no matching asset for mcdr plugin {p['name']}")
+            best.pop("_date", None)
+            return best
         elif p["source"] == "modrinth":
             r = fetch_modrinth_latest(p["project"], loader="mcdreforged")
             return {
@@ -466,13 +593,16 @@ def build_lock(per_mod: dict, optional: set, target_mc: str, fill_hash: bool) ->
             r = dict(r)
             r["sha512"] = stream_sha512(r["url"])
 
-        mods_out.append({
+        entry = {
             "name":     name,
             "filename": r["filename"],
             "url":      r["url"],
             "sha512":   r["sha512"],
             "version":  r["version"],
-        })
+        }
+        if r.get("_sha256"):
+            entry["_sha256"] = r["_sha256"]
+        mods_out.append(entry)
     return {
         "mc_version": target_mc,
         "loader":     LOADER,
@@ -492,48 +622,66 @@ def _public_lock(lock: dict, key: str) -> dict:
 
 def _download_one(entry: dict, out_dir: str) -> dict:
     """Download a single jar, verify sha512/_sha256, and return public entry."""
-    target = os.path.join(out_dir, entry["filename"])
-    req = urllib.request.Request(entry["url"], headers={"User-Agent": UA})
-    tmp = target + ".tmp"
+    filename = _validate_filename(entry.get("filename"))
+    url = _validate_https_url(entry.get("url"))
+    out_root = os.path.realpath(out_dir)
+    target = os.path.join(out_root, filename)
+    resolved_target = os.path.realpath(target)
+    if os.path.commonpath([out_root, resolved_target]) != out_root or os.path.dirname(resolved_target) != out_root:
+        raise ValueError(f"resolved target path escapes out_dir: {filename!r}")
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
     expected_sha256 = entry.get("_sha256")
 
-    def _fetch() -> tuple[str, str | None]:
+    def _fetch() -> tuple[str, str, str | None]:
         h512 = hashlib.sha512()
         h256 = hashlib.sha256() if expected_sha256 else None
+        fd, tmp = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=out_root)
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fh:
-                while True:
-                    chunk = resp.read(1 << 16)
-                    if not chunk:
-                        break
-                    h512.update(chunk)
-                    if h256 is not None:
-                        h256.update(chunk)
-                    fh.write(chunk)
+            with os.fdopen(fd, "wb") as fh:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    while True:
+                        chunk = resp.read(1 << 16)
+                        if not chunk:
+                            break
+                        h512.update(chunk)
+                        if h256 is not None:
+                            h256.update(chunk)
+                        fh.write(chunk)
         except Exception:
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise
-        return h512.hexdigest(), (h256.hexdigest() if h256 is not None else None)
+        return tmp, h512.hexdigest(), (h256.hexdigest() if h256 is not None else None)
 
-    digest, digest_sha256 = _retry_http(entry["filename"], _fetch)
-    expected = entry.get("sha512")
-    if expected and expected != digest:
-        os.unlink(tmp)
-        raise RuntimeError(f"sha512 mismatch for {entry['filename']}: expected {expected} got {digest}")
-    if expected_sha256 and expected_sha256.lower() != digest_sha256:
-        os.unlink(tmp)
-        raise RuntimeError(
-            f"sha256 mismatch for {entry['filename']}: expected {expected_sha256} got {digest_sha256}"
-        )
-    os.replace(tmp, target)
-    log(f"  [ok] {entry['filename']} ({os.path.getsize(target)} bytes)")
+    tmp, digest, digest_sha256 = _retry_http(filename, _fetch)
+    try:
+        expected = entry.get("sha512")
+        if expected and expected != digest:
+            raise RuntimeError(f"sha512 mismatch for {filename}: expected {expected} got {digest}")
+        if expected_sha256 and expected_sha256.lower() != digest_sha256:
+            raise RuntimeError(
+                f"sha256 mismatch for {filename}: expected {expected_sha256} got {digest_sha256}"
+            )
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    log(f"  [ok] {filename} ({os.path.getsize(target)} bytes)")
     out = {k: v for k, v in entry.items() if not k.startswith("_")}
     out["sha512"] = digest
     return out
 
 
 def download_all(lock: dict, out_dir: str, workers: int = 6, key: str = "mods") -> dict:
+    seen_filenames: set[str] = set()
+    for entry in lock[key]:
+        fname = _validate_filename(entry.get("filename"))
+        _validate_https_url(entry.get("url"))
+        if fname in seen_filenames:
+            raise ValueError(f"duplicate filename in {key}: {fname!r}")
+        seen_filenames.add(fname)
     os.makedirs(out_dir, exist_ok=True)
     log(f"downloading {len(lock[key])} jars -> {out_dir}")
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:

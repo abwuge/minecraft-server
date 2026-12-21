@@ -49,6 +49,7 @@ RUN --mount=type=cache,id=apt-cache-${BUILDARCH},target=/var/cache/apt,sharing=l
 FROM builder AS packages
 ARG PACKAGE_REFRESH=manual
 COPY scripts/resolve-packages.py /build/resolve-packages.py
+COPY base/install-mcdr-plugins.py /build/install-mcdr-plugins.py
 COPY packages.toml /build/packages.toml
 RUN set -eux; \
     mkdir -p /resolved/mods /resolved/mcdr-plugins; \
@@ -58,17 +59,8 @@ RUN set -eux; \
         --download /resolved/mcdr-plugins > /resolved/mcdr-plugins.resolved.json; \
     jq -r .mcdr_version /resolved/mcdr-plugins.resolved.json > /resolved/mcdr.version; \
     jq '{mc_version, fabric_loader_version, fabric_installer_version}' \
-        /resolved/mods.resolved.json > /resolved/fabric.json
-RUN python3 - <<'PY'
-from pathlib import Path
-import zipfile
-requirements = set()
-for plugin in Path('/resolved/mcdr-plugins').iterdir():
-    with zipfile.ZipFile(plugin) as archive:
-        if 'requirements.txt' in archive.namelist():
-            requirements.update(archive.read('requirements.txt').decode().splitlines())
-Path('/resolved/requirements.txt').write_text('\n'.join(sorted(requirements)) + '\n')
-PY
+        /resolved/mods.resolved.json > /resolved/fabric.json; \
+    python3 /build/install-mcdr-plugins.py --extract-requirements /resolved/requirements.txt /resolved/mcdr-plugins
 RUN find /resolved -exec touch -h -d @0 {} +
 
 # Only Minecraft, Fabric loader or installer changes rebuild this layer.
@@ -81,6 +73,7 @@ RUN set -eux; \
     mkdir -p /fabric; \
     curl -fL --retry 5 --retry-delay 2 --retry-all-errors --output /fabric/fabric-server-launch.jar \
         "https://meta.fabricmc.net/v2/versions/loader/${MC}/${LOADER}/${INSTALLER}/server/jar"; \
+    python3 -c "import sys, zipfile; z = zipfile.ZipFile('/fabric/fabric-server-launch.jar'); bad = z.testzip(); ok = bad is None and 'META-INF/MANIFEST.MF' in z.namelist(); z.close(); sys.exit(0 if ok else f'invalid fabric launcher jar: bad={bad}')"; \
     printf '%s-%s-%s\n' "$MC" "$LOADER" "$INSTALLER" > /fabric/.fabric-version; \
     cd /fabric && java -jar fabric-server-launch.jar nogui </dev/null; \
     test -d .fabric && test -d libraries; \
@@ -93,16 +86,21 @@ FROM system AS mcdr
 COPY --link --from=packages /resolved/requirements.txt /build/requirements.txt
 COPY --link --from=packages /resolved/mcdr.version /build/mcdr.version
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m venv /opt/mcdr \
- && /opt/mcdr/bin/pip install --no-compile --upgrade pip \
- && /opt/mcdr/bin/pip install --no-compile "mcdreforged==$(cat /build/mcdr.version)" -r /build/requirements.txt \
- && find /opt/mcdr -type d -name __pycache__ -prune -exec rm -rf {} + \
- && find /opt/mcdr -exec touch -h -d @0 {} +
+    set -eux; \
+    python3 -m venv /opt/mcdr; \
+    /opt/mcdr/bin/pip install --no-compile --upgrade pip; \
+    if [ -s /build/requirements.txt ]; then \
+      /opt/mcdr/bin/pip install --no-compile "mcdreforged==$(cat /build/mcdr.version)" -r /build/requirements.txt; \
+    else \
+      /opt/mcdr/bin/pip install --no-compile "mcdreforged==$(cat /build/mcdr.version)"; \
+    fi; \
+    find /opt/mcdr -type d -name __pycache__ -prune -exec rm -rf {} +; \
+    find /opt/mcdr -exec touch -h -d @0 {} +
 
 FROM mcdr AS validated-plugins
 COPY --link --from=packages /resolved/mcdr-plugins /opt/server/mcdr-plugins
 COPY base/install-mcdr-plugins.py /build/install-mcdr-plugins.py
-RUN /opt/mcdr/bin/python /build/install-mcdr-plugins.py /opt/server/mcdr-plugins
+RUN /opt/mcdr/bin/python /build/install-mcdr-plugins.py --validate-only /opt/server/mcdr-plugins
 
 FROM system
 ENV PATH=/opt/mcdr/bin:$PATH
@@ -118,7 +116,7 @@ COPY --link packages.toml /opt/server/packages.toml
 COPY --link base/install-mcdr-plugins.py /opt/server/install-mcdr-plugins.py
 COPY --link base/mcdr/config.yml.tmpl /opt/server/mcdr-config.yml.tmpl
 
-LABEL org.opencontainers.image.source="https://github.com/OWNER/minecraft-server" \
+LABEL org.opencontainers.image.source="https://github.com/abwuge/minecraft-server" \
       org.opencontainers.image.description="Minecraft Fabric + MCDR base image"
 
 WORKDIR /data
