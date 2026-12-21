@@ -644,10 +644,10 @@ class ManagerTests(unittest.TestCase):
             ps1,
             r"& docker network create \$network \| Out-Null\s*if \(\$LASTEXITCODE -ne 0\)\s*\{\s*throw\s+",
         )
-        # clean-data exits 1 when cancelled and checks Test-Path before Remove-Item
+        # clean-data exits 1 when cancelled, skips Manager down when .env missing, and checks Test-Path before Remove-Item
         self.assertRegex(
             ps1,
-            r"'clean-data'\s*\{[^}]*Read-Host[^}]*-ne 'YES'\)\s*\{\s*exit 1\s*\}[^}]*Manager down[^}]*if \(Test-Path 'data'\)\s*\{\s*Remove-Item -Recurse -Force 'data'\s*\}",
+            r"'clean-data'\s*\{[^}]*Read-Host[^}]*-ne 'YES'\)\s*\{\s*exit 1\s*\}\s*if \(Test-Path '\.env'\)\s*\{\s*Manager down\s*\}\s*if \(Test-Path 'data'\)\s*\{\s*Remove-Item -Recurse -Force 'data'\s*\}",
         )
 
     def test_mcnet_sh_refresh_cleans_stage_on_first_download_mv_failure_and_signal(self):
@@ -764,6 +764,345 @@ class ManagerTests(unittest.TestCase):
                             proc.wait(timeout=5)
                     self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual(list(work.glob('.mcnet-refresh.*')), [])
+
+    def test_down_respects_specific_services_and_validates_unknown(self):
+        stopped = []
+
+        class RecordingDocker:
+            def stop(self, name):
+                stopped.append(name)
+
+        manager = object.__new__(m.Manager)
+        manager.docker = RecordingDocker()
+        manager.env = {}
+
+        manager.run('down', ['proxy'])
+        self.assertEqual(stopped, ['mcnet-proxy'])
+
+        stopped.clear()
+        manager.run('down', ['mcsm-daemon', 'main', 'main'])
+        self.assertEqual(stopped, ['mcnet-main', 'mcnet-mcsm-daemon'])
+
+        stopped.clear()
+        manager.run('down', [])
+        self.assertEqual(
+            stopped,
+            ['mcnet-proxy', 'mcnet-create', 'mcnet-mirror', 'mcnet-main',
+             'mcnet-gateway', 'mcnet-mcsm-web', 'mcnet-mcsm-daemon'],
+        )
+
+        with self.assertRaises(ValueError):
+            manager.run('down', ['nonexistent'])
+
+    def test_restart_requires_alive_daemon_before_removing_game_containers(self):
+        events = []
+
+        class FakeDocker:
+            def __init__(self, daemon_state):
+                self.daemon_state = daemon_state
+
+            def inspect(self, name):
+                if name == 'mcnet-mcsm-daemon':
+                    return self.daemon_state
+                return {'State': {'Running': True, 'Status': 'running'}}
+
+            def stop(self, name):
+                events.append(('stop', name))
+
+            def remove(self, name):
+                events.append(('remove', name))
+
+            def request(self, method, path, data=None, raw=False):
+                events.append((method, path))
+                return {}
+
+        # Daemon stopped: restart main must fail before stopping/removing mcnet-main
+        manager = object.__new__(m.Manager)
+        manager.docker = FakeDocker({'State': {'Running': False}})
+        manager.env = {}
+        manager.status = lambda: events.append(('status',))
+        with self.assertRaises(RuntimeError):
+            manager.run('restart', ['main'])
+        self.assertEqual(events, [])
+
+        # Daemon missing: restart gateway (non-game) is still allowed
+        manager.docker = FakeDocker(None)
+        manager.run('restart', ['gateway'])
+        self.assertIn(('POST', '/containers/mcnet-gateway/restart?t=30'), events)
+
+        # Daemon running but control status fails: must fail before deleting container
+        events.clear()
+        manager.docker = FakeDocker({'State': {'Running': True}})
+        manager.control = lambda cmd, services=(): (_ for _ in ()).throw(RuntimeError('daemon auth failed'))
+        with self.assertRaises(RuntimeError):
+            manager.run('restart', ['main'])
+        self.assertEqual(events, [])
+
+        # Daemon running and healthy: restart deduplicates and restarts game container
+        events.clear()
+        manager.control = lambda cmd, services=(): json.dumps([{'service': s, 'status': 0} for s in services])
+        manager.wait = lambda cond, desc, timeout=180: None
+        manager.start_game = lambda svc: events.append(('start', svc))
+        manager.run('restart', ['main', 'main'])
+        self.assertEqual(events, [('stop', 'mcnet-main'), ('remove', 'mcnet-main'), ('start', 'main'), ('status',)])
+
+    def test_gateway_spec_strictly_validates_mcsm_public_url_scheme(self):
+        manager = object.__new__(m.Manager)
+        manager.source = '/srv/mcnet'
+
+        for url, expected in (
+            ('', 'localhost'),
+            ('   ', 'localhost'),
+            ('https://mcsm.example.com', 'mcsm.example.com'),
+            ('http://panel.local:8080/path', 'panel.local'),
+        ):
+            manager.env = {
+                'MCNET_DATA_PATH': '/srv/mcnet/data',
+                'MCNET_NETWORK': 'mcnet',
+                'MCSM_PUBLIC_URL': url,
+                'TZ': 'Etc/UTC',
+            }
+            spec = manager.gateway_spec()
+            self.assertIn('MCSM_HOST=' + expected, spec['Env'])
+
+        for bad_url in ('mcsm.example.com', 'ftp://mcsm.example.com', 'ws://mcsm.example.com', 'https://', 'https:///only-path'):
+            with self.subTest(bad_url=bad_url):
+                manager.env = {
+                    'MCNET_DATA_PATH': '/srv/mcnet/data',
+                    'MCNET_NETWORK': 'mcnet',
+                    'MCSM_PUBLIC_URL': bad_url,
+                    'TZ': 'Etc/UTC',
+                }
+                with self.assertRaises(ValueError):
+                    manager.gateway_spec()
+
+    def test_docker_pull_streams_line_by_line_and_propagates_errors(self):
+        class FakeResponse:
+            def __init__(self, status, lines, body=b''):
+                self.status = status
+                self._lines = list(lines)
+                self._body = body
+                self.read_called = False
+                self.lines_read = 0
+
+            def readline(self):
+                if not self._lines:
+                    return b''
+                self.lines_read += 1
+                return self._lines.pop(0)
+
+            def read(self):
+                self.read_called = True
+                return self._body
+
+        class FakeConnection:
+            def __init__(self, response, timeout):
+                self.response = response
+                self.timeout = timeout
+                self.closed = False
+                self.requests = []
+
+            def request(self, method, path, body=None, headers=None):
+                self.requests.append((method, path))
+
+            def getresponse(self):
+                return self.response
+
+            def close(self):
+                self.closed = True
+
+        # Streaming success reads line-by-line without calling read()
+        resp = FakeResponse(200, [b'{"status":"Pulling"}\r\n', b'\r\n', b'{"status":"Done"}\r\n'])
+        conns = []
+        docker = m.Docker()
+        docker._connect = lambda timeout=240: conns.append(FakeConnection(resp, timeout)) or conns[-1]
+        docker.pull('ghcr.io/abwuge/mc-proxy:latest', timeout=90)
+        self.assertFalse(resp.read_called)
+        self.assertEqual(resp.lines_read, 3)
+        self.assertEqual(conns[-1].timeout, 90)
+        self.assertTrue(conns[-1].closed)
+
+        # Mid-stream error aborts immediately without reading remaining lines
+        err_resp = FakeResponse(200, [
+            b'{"status":"Pulling"}\r\n',
+            b'{"error":"pull access denied"}\r\n',
+            b'{"status":"never reached"}\r\n',
+        ])
+        docker._connect = lambda timeout=240: conns.append(FakeConnection(err_resp, timeout)) or conns[-1]
+        with self.assertRaisesRegex(RuntimeError, 'pull access denied'):
+            docker.pull('ghcr.io/abwuge/mc-proxy:latest')
+        self.assertEqual(err_resp.lines_read, 2)
+        self.assertTrue(conns[-1].closed)
+
+        # HTTP error status raises DockerError
+        http_err_resp = FakeResponse(404, [], body=b'{"message":"manifest unknown"}')
+        docker._connect = lambda timeout=240: conns.append(FakeConnection(http_err_resp, timeout)) or conns[-1]
+        with self.assertRaises(m.DockerError) as ctx:
+            docker.pull('ghcr.io/abwuge/mc-proxy:missing')
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertTrue(conns[-1].closed)
+
+    def test_panel_spec_daemon_env_is_minimal_and_web_daemon_data_is_readonly(self):
+        manager = object.__new__(m.Manager)
+        manager.source = '/srv/mcnet'
+        manager.env = {
+            'MCNET_DATA_PATH': '/srv/mcnet/data',
+            'MCNET_NETWORK': 'mcnet',
+            'TZ': 'Asia/Shanghai',
+            'RCON_PASSWORD': 'super-secret-rcon',
+            'VELOCITY_FORWARDING_SECRET': 'super-secret-forward',
+            'MCSM_ADMIN_PASSWORD': 'SecretAdminPassword1',
+            'MAIN_XMX': '6G',
+            'MOTD_PROXY': 'hello',
+            'ONLINE_MODE': 'true',
+        }
+        daemon_spec = manager.panel_spec('mcsm-daemon')
+        self.assertEqual(
+            daemon_spec['Env'],
+            ['MCNET_DATA_PATH=/srv/mcnet/data', 'MCNET_NETWORK=mcnet', 'TZ=Asia/Shanghai'],
+        )
+        # Changing unrelated game parameters or secrets must not alter daemon spec
+        manager.env['MAIN_XMX'] = '8G'
+        manager.env['RCON_PASSWORD'] = 'rotated-secret'
+        self.assertEqual(manager.panel_spec('mcsm-daemon'), daemon_spec)
+
+        # mcsm-web mounts /mcnet-daemon-data explicitly as ReadOnly: True
+        web_spec = manager.panel_spec('mcsm-web')
+        daemon_data_mount = next(
+            bind for bind in web_spec['HostConfig']['Mounts']
+            if bind['Target'] == '/mcnet-daemon-data'
+        )
+        self.assertTrue(daemon_data_mount['ReadOnly'])
+
+    def test_read_env_strips_values_consistently(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            (tmp_root / '.env').write_text(
+                '  # comment=ignored\n'
+                '  GHCR_OWNER =  myorg  \n'
+                '  MOTD_PROXY =  hello world  \n'
+                'EMPTY_KEY =   \n',
+                encoding='utf-8',
+            )
+            with patch.object(m, 'ROOT', tmp_root):
+                parsed = m.read_env()
+            self.assertEqual(
+                parsed,
+                {'GHCR_OWNER': 'myorg', 'MOTD_PROXY': 'hello world', 'EMPTY_KEY': ''},
+            )
+
+    def test_install_and_update_preserve_existing_caddyfile_and_save_example(self):
+        valid_sha = 'c' * 40
+        with tempfile.TemporaryDirectory() as tmpdir:
+            work = Path(tmpdir)
+            bin_dir = work / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'docker').write_text('#!/usr/bin/env bash\nexit 0\n')
+            (bin_dir / 'docker').chmod(0o755)
+            stub_mcnet = work / 'stub-mcnet.sh'
+            stub_mcnet.write_text('#!/usr/bin/env bash\nexit 0\n')
+            fake_curl = bin_dir / 'curl'
+            fake_curl.write_text(
+                '#!/usr/bin/env bash\n'
+                'url=""; out=""\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    -*) shift ;;\n'
+                '    *) url="$1"; shift ;;\n'
+                '  esac\n'
+                'done\n'
+                f'if [[ "$url" == *"/commits/main" ]]; then printf \'{{"sha":"{valid_sha}"}}\'; exit 0; fi\n'
+                f'if [[ "$url" == *"/mcnet.sh" ]]; then cp "{stub_mcnet}" "$out"; exit 0; fi\n'
+                'if [[ "$url" == *"/Caddyfile" ]]; then printf "UPSTREAM_CADDY\\n" > "$out"; exit 0; fi\n'
+                'printf "OK\\n" > "$out"\n'
+            )
+            fake_curl.chmod(0o755)
+            env = os.environ.copy()
+            env['PATH'] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            # 1. install.sh writes Caddyfile when absent, preserves it and saves .example when present
+            target = work / 'install-dir'
+            subprocess.run(['bash', str(ROOT / 'install.sh'), str(target)], env=env, check=True, capture_output=True, text=True)
+            self.assertEqual((target / 'config/gateway/Caddyfile').read_text(), 'UPSTREAM_CADDY\n')
+            self.assertFalse((target / 'config/gateway/Caddyfile.example').exists())
+
+            (target / 'config/gateway/Caddyfile').write_text('USER_CUSTOM_CADDY\n')
+            subprocess.run(['bash', str(ROOT / 'install.sh'), str(target)], env=env, check=True, capture_output=True, text=True)
+            self.assertEqual((target / 'config/gateway/Caddyfile').read_text(), 'USER_CUSTOM_CADDY\n')
+            self.assertEqual((target / 'config/gateway/Caddyfile.example').read_text(), 'UPSTREAM_CADDY\n')
+
+            # 2. mcnet.sh update preserves existing Caddyfile and writes .example
+            upd = work / 'update-dir'
+            upd.mkdir()
+            shutil.copy2(ROOT / 'mcnet.sh', upd / 'mcnet.sh')
+            (upd / 'config/gateway').mkdir(parents=True)
+            (upd / 'config/gateway/Caddyfile').write_text('USER_UPDATE_CADDY\n')
+            subprocess.run(['bash', str(upd / 'mcnet.sh'), 'update'], cwd=upd, env=env, check=True, capture_output=True, text=True)
+            self.assertEqual((upd / 'config/gateway/Caddyfile').read_text(), 'USER_UPDATE_CADDY\n')
+            self.assertEqual((upd / 'config/gateway/Caddyfile.example').read_text(), 'UPSTREAM_CADDY\n')
+
+        # 3. install.ps1 and mcnet.ps1 guard Caddyfile overwrite with Test-Path and save .example
+        for ps_name in ('install.ps1', 'mcnet.ps1'):
+            text = (ROOT / ps_name).read_text(encoding='utf-8')
+            self.assertIn("config/gateway/Caddyfile.example", text)
+            self.assertRegex(text, r"-eq 'config/gateway/Caddyfile' -and \(Test-Path ")
+
+    def test_mcnet_sh_init_atomic_0600_preserves_inode_and_clean_data_without_env(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            work = Path(tmpdir)
+            shutil.copy2(ROOT / 'mcnet.sh', work / 'mcnet.sh')
+            shutil.copy2(ROOT / '.env.example', work / '.env.example')
+
+            # First init creates .env with 0600 atomically (no leftover temp files)
+            subprocess.run(['bash', str(work / 'mcnet.sh'), 'init'], cwd=work, check=True, capture_output=True, text=True)
+            env_file = work / '.env'
+            self.assertTrue(env_file.exists())
+            self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(work.glob('.env.*.tmp')), [])
+            original_inode = env_file.stat().st_ino
+
+            # Subsequent init tightens permissions back to 0600 while preserving inode
+            env_file.chmod(0o644)
+            subprocess.run(['bash', str(work / 'mcnet.sh'), 'init'], cwd=work, check=True, capture_output=True, text=True)
+            self.assertEqual(env_file.stat().st_ino, original_inode)
+            self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+
+            # clean-data in uninitialized dir (no .env) deletes data/ without creating .env
+            uninit = work / 'uninit'
+            uninit.mkdir()
+            shutil.copy2(ROOT / 'mcnet.sh', uninit / 'mcnet.sh')
+            shutil.copy2(ROOT / '.env.example', uninit / '.env.example')
+            (uninit / 'data').mkdir()
+            (uninit / 'data/file.txt').write_text('x')
+            subprocess.run(
+                ['bash', str(uninit / 'mcnet.sh'), 'clean-data'],
+                cwd=uninit,
+                input='YES\n',
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertFalse((uninit / 'data').exists())
+            self.assertFalse((uninit / '.env').exists())
+
+    def test_mcnet_ps1_logs_console_exitcode_and_init_safe_write_acl(self):
+        ps1 = (ROOT / 'mcnet.ps1').read_text(encoding='utf-8')
+        # logs and console propagate non-zero $LASTEXITCODE
+        self.assertRegex(
+            ps1,
+            r"(?s)'logs'\s*\{.*?& docker logs -f --tail=200 \"mcnet-\$service\"\s*if \(\$LASTEXITCODE -ne 0\)\s*\{\s*exit \$LASTEXITCODE\s*\}",
+        )
+        self.assertRegex(
+            ps1,
+            r"(?s)'console'\s*\{.*?& docker attach \"mcnet-\$\(\$Arguments\[0\]\)\"\s*if \(\$LASTEXITCODE -ne 0\)\s*\{\s*exit \$LASTEXITCODE\s*\}",
+        )
+        # Init protects private file ACL and uses atomic temp file move
+        self.assertIn('function Protect-PrivateFile', ps1)
+        self.assertIn('SetAccessRuleProtection($true, $false)', ps1)
+        self.assertIn('Protect-PrivateFile $tmpPath', ps1)
+        self.assertIn('Move-Item -Force $tmpPath $envPath', ps1)
+        self.assertIn('Protect-PrivateFile $envPath', ps1)
 
 
 if __name__ == '__main__': unittest.main()

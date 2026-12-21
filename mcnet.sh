@@ -6,11 +6,15 @@ CMD="${1:-help}"
 [ "$#" -eq 0 ] || shift
 
 _init() {
-  python3 - <<'PY'
+  (
+    umask 077
+    python3 - <<'PY'
 from pathlib import Path
-import re, secrets, socket
+import fcntl, os, re, secrets, socket, tempfile
 p = Path('.env')
-s = p.read_text() if p.exists() else Path('.env.example').read_text()
+existed = p.exists()
+original = p.read_text() if existed else None
+s = original if existed else Path('.env.example').read_text()
 def get(key):
     m = re.search(r'(?m)^' + key + r'=(.*)$', s)
     return m.group(1).strip() if m else ''
@@ -33,10 +37,43 @@ if not get('MCSM_NODE_ADDRESS') and not get('MCSM_PUBLIC_URL'):
         except OSError:
             address = '127.0.0.1'
     put('MCSM_NODE_ADDRESS', address)
-p.write_text(s)
-p.chmod(0o600)
+if not existed:
+    fd, tmp_name = tempfile.mkstemp(prefix='.env.', suffix='.tmp', dir=str(p.parent))
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            fd = -1
+            handle.write(s)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.chmod(0o600)
+        os.replace(tmp, p)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+elif s != original:
+    data = s.encode('utf-8')
+    fd = os.open(p, os.O_WRONLY, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.fchmod(fd, 0o600)
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            written += os.write(fd, view[written:])
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+elif (p.stat().st_mode & 0o777) != 0o600:
+    p.chmod(0o600)
 print('[init] 配置已就绪')
 PY
+  )
 }
 
 _image() {
@@ -123,9 +160,14 @@ _refresh() {
     done
     chmod +x "$stage/mcnet.sh" || return $?
     mkdir -p config/gateway || return $?
-    for f in .env.example mcnet.py mcnet.sh config/gateway/Caddyfile; do
+    for f in .env.example mcnet.py mcnet.sh; do
       mv -f "$stage/$f" "$f" || return $?
     done
+    if [ -e config/gateway/Caddyfile ]; then
+      mv -f "$stage/config/gateway/Caddyfile" config/gateway/Caddyfile.example || return $?
+    else
+      mv -f "$stage/config/gateway/Caddyfile" config/gateway/Caddyfile || return $?
+    fi
   }
   _refresh_stage || status=$?
   unset -f _refresh_stage
@@ -141,7 +183,7 @@ case "$CMD" in
 用法: ./mcnet.sh 命令 [子命令]
   init                     初始化 .env
   up [服务]                应用配置并通过 MCSManager 启动容器
-  down                     停止全部服务，保留数据
+  down [服务]              停止指定或全部服务，保留数据
   restart [服务]           重启服务
   ps                       查看容器和面板状态
   logs [服务]              跟随日志，默认 proxy
@@ -169,6 +211,7 @@ EOF
   clean-data)
     read -r -p '确认删除全部 data/？输入 YES: ' ans
     [ "$ans" = YES ] || exit 1
-    _manager down; rm -rf data/ ;;
+    if [ -f .env ]; then _manager down; fi
+    rm -rf data/ ;;
   *) echo "[error] 未知命令: $CMD；运行 ./mcnet.sh help 查看帮助" >&2; exit 1 ;;
 esac

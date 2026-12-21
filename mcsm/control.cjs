@@ -6,19 +6,30 @@ const roles = ['main', 'mirror', 'create', 'proxy'];
 const PREFIX = 'mcnet-';
 
 function managedService(instance) {
-  const nickname = instance && instance.config && instance.config.nickname;
+  const config = instance && instance.config;
+  if (!config || config.processType !== 'docker') return null;
+  if (!Array.isArray(config.tag) || !config.tag.includes('mcnet')) return null;
+  const nickname = config.nickname;
   if (typeof nickname !== 'string' || !nickname.startsWith(PREFIX)) return null;
   const service = nickname.slice(PREFIX.length);
   return roles.includes(service) ? service : null;
 }
 
+function normalizeServices(requested) {
+  const raw = requested && requested.length ? requested : roles;
+  const unique = [...new Set(raw)];
+  if (unique.some(s => !roles.includes(s))) throw new Error('Unknown game service');
+  return unique;
+}
+
 function selectManagedInstances(overview, services = roles) {
+  const requested = [...new Set(services)];
   const matched = overview.filter(i => {
     const service = managedService(i);
-    return service !== null && services.includes(service);
+    return service !== null && requested.includes(service);
   });
   const unique = new Set(matched.map(managedService));
-  if (matched.length !== services.length || unique.size !== services.length) {
+  if (matched.length !== requested.length || unique.size !== requested.length) {
     throw new Error('Managed instance is missing');
   }
   return matched;
@@ -58,9 +69,8 @@ function main() {
     try {
       const key = JSON.parse(fs.readFileSync('data/Config/global.json')).key;
       if (!await request('auth', key)) throw new Error('Daemon authentication failed');
-      const command = process.argv[2], requested = process.argv.slice(3);
-      const services = requested.length ? requested : roles;
-      if (services.some(s => !roles.includes(s))) throw new Error('Unknown game service');
+      const command = process.argv[2];
+      const services = normalizeServices(process.argv.slice(3));
       const instances = selectManagedInstances(await request('instance/overview', {}), services);
       if (command === 'status') {
         console.log(JSON.stringify(formatStatus(instances)));
@@ -79,5 +89,5 @@ function main() {
   });
 }
 
-module.exports = { roles, managedService, selectManagedInstances, formatStatus };
+module.exports = { roles, managedService, normalizeServices, selectManagedInstances, formatStatus };
 if (require.main === module) main();

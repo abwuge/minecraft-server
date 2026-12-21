@@ -4,8 +4,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {prepareDaemon, prepareWeb, credentials, gameConfig, deploymentEnv} = require('../mcsm/bootstrap.cjs');
-const {managedService, selectManagedInstances, formatStatus} = require('../mcsm/control.cjs');
+const {
+  APP_ARGS, prepareDaemon, prepareWeb, credentials, gameConfig, deploymentEnv,
+  write, exitCodeFor, stopChild, initializeAdmin, main
+} = require('../mcsm/bootstrap.cjs');
+const {managedService, normalizeServices, selectManagedInstances, formatStatus} = require('../mcsm/control.cjs');
+const {EventEmitter} = require('node:events');
 test('control reads current deployment values instead of stale container environment', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcnet-env-'));
   const file = path.join(root, '.env');
@@ -140,11 +144,11 @@ test('mirror API account uses existing node and instance IDs without changing ad
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
 
-test('control strictly requires mcnet- prefix and ignores custom same-named instances', () => {
-  const mk = (nickname, id, status = 3) => ({
+test('control strictly requires mcnet- prefix, docker processType and mcnet tag, and deduplicates services', () => {
+  const mk = (nickname, id, status = 3, processType = 'docker', tag = ['mcnet']) => ({
     instanceUuid: id,
     status,
-    config: { nickname, processType: 'docker' },
+    config: { nickname, processType, tag },
     info: { cpuUsage: 1.5, memoryUsage: 256 }
   });
   const overview = [
@@ -153,6 +157,9 @@ test('control strictly requires mcnet- prefix and ignores custom same-named inst
     mk('mirror', 'custom-mirror', 0),
     mk('create', 'custom-create', 0),
     mk('mcnet-other', 'custom-mcnet-other', 0),
+    mk('mcnet-main', 'custom-general-main', 0, 'general', ['mcnet']),
+    mk('mcnet-main', 'custom-untagged-main', 0, 'docker', ['user-custom']),
+    { instanceUuid: 'custom-notag-main', status: 0, config: { nickname: 'mcnet-main', processType: 'docker' }, info: { cpuUsage: 0, memoryUsage: 0 } },
     mk('mcnet-main', 'managed-main', 3),
     mk('mcnet-mirror', 'managed-mirror', 0),
     mk('mcnet-create', 'managed-create', 3),
@@ -161,6 +168,8 @@ test('control strictly requires mcnet- prefix and ignores custom same-named inst
 
   assert.equal(managedService(mk('main', 'custom-main')), null);
   assert.equal(managedService(mk('mcnet-other', 'custom-other')), null);
+  assert.equal(managedService(mk('mcnet-main', 'custom-general', 0, 'general', ['mcnet'])), null);
+  assert.equal(managedService(mk('mcnet-main', 'custom-untagged', 0, 'docker', [])), null);
   assert.equal(managedService(mk('mcnet-main', 'managed-main')), 'main');
 
   const all = selectManagedInstances(overview);
@@ -168,18 +177,148 @@ test('control strictly requires mcnet- prefix and ignores custom same-named inst
     'managed-main', 'managed-mirror', 'managed-create', 'managed-proxy'
   ]);
   assert.deepEqual(
-    formatStatus(selectManagedInstances(overview, ['main', 'proxy'])),
+    formatStatus(selectManagedInstances(overview, ['main', 'proxy', 'main'])),
     [
       { service: 'main', id: 'managed-main', status: 3, processType: 'docker', cpu: 1.5, memory: 256 },
       { service: 'proxy', id: 'managed-proxy', status: 3, processType: 'docker', cpu: 1.5, memory: 256 },
     ]
   );
+  assert.deepEqual(normalizeServices(['proxy', 'main', 'proxy']), ['proxy', 'main']);
+  assert.deepEqual(normalizeServices([]), ['main', 'mirror', 'create', 'proxy']);
+  assert.throws(() => normalizeServices(['main', 'unknown']), /Unknown game service/);
 
-  // Only unprefixed custom instance present must not match as a managed instance
+  // Only unprefixed or untagged custom instance present must not match as a managed instance
   assert.throws(
-    () => selectManagedInstances([mk('main', 'custom-main')], ['main']),
+    () => selectManagedInstances([
+      mk('main', 'custom-main'),
+      mk('mcnet-main', 'custom-untagged', 0, 'docker', []),
+      mk('mcnet-main', 'custom-general', 0, 'general', ['mcnet']),
+    ], ['main']),
     /Managed instance is missing/
   );
+});
+
+test('bootstrap places --max-old-space-size before app.js and computes non-zero exit code on signal', () => {
+  assert.deepEqual(APP_ARGS, ['--max-old-space-size=8192', 'app.js']);
+  assert.ok(APP_ARGS.indexOf('--max-old-space-size=8192') < APP_ARGS.indexOf('app.js'));
+  assert.equal(exitCodeFor(0, null), 0);
+  assert.equal(exitCodeFor(2, null), 2);
+  assert.equal(exitCodeFor(null, 'SIGTERM'), 128 + os.constants.signals.SIGTERM);
+  assert.equal(exitCodeFor(null, 'SIGKILL'), 128 + os.constants.signals.SIGKILL);
+  assert.equal(exitCodeFor(null, null), 1);
+});
+
+test('write creates 0600 temp file atomically and tightens existing permissive files', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcnet-write-'));
+  try {
+    const file = path.join(root, 'secret.json');
+    fs.writeFileSync(file, '{"old":true}', { mode: 0o644 });
+    fs.chmodSync(file, 0o644);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o644);
+
+    write(file, { secret: 'value' });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { secret: 'value' });
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(fs.readdirSync(root), ['secret.json']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('initializeAdmin validates credentials before retry loop and passes AbortSignal timeout to fetch', async () => {
+  const prevPassword = process.env.MCSM_ADMIN_PASSWORD;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcnet-admin-'));
+  try {
+    process.env.MCSM_ADMIN_PASSWORD = 'weak';
+    let fetchCalls = 0;
+    let sleepCalls = 0;
+    await assert.rejects(
+      () => initializeAdmin({
+        fetchImpl: async () => { fetchCalls++; return { json: async () => ({}) }; },
+        sleep: async () => { sleepCalls++; },
+        maxAttempts: 5,
+      }),
+      /MCSM_ADMIN_PASSWORD/
+    );
+    assert.equal(fetchCalls, 0);
+    assert.equal(sleepCalls, 0);
+
+    process.env.MCSM_ADMIN_PASSWORD = 'ValidPassword123';
+    const seenSignals = [];
+    const credFile = path.join(root, 'mcnet-credentials.json');
+    await initializeAdmin({
+      credentialsFile: credFile,
+      timeoutMs: 2500,
+      fetchImpl: async (url, init) => {
+        seenSignals.push(init && init.signal);
+        if (url.endsWith('/status')) return { json: async () => ({ status: 200, data: { isInstall: false } }) };
+        if (url.endsWith('/install')) return { json: async () => ({ status: 200 }) };
+        throw new Error('unexpected url: ' + url);
+      },
+      sleep: async () => {},
+    });
+    assert.equal(seenSignals.length, 2);
+    assert.ok(seenSignals.every(s => s instanceof AbortSignal));
+    assert.equal(fs.statSync(credFile).mode & 0o777, 0o600);
+  } finally {
+    if (prevPassword === undefined) delete process.env.MCSM_ADMIN_PASSWORD;
+    else process.env.MCSM_ADMIN_PASSWORD = prevPassword;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('main stops child with SIGTERM on init failure, escalates reload SIGTERM to SIGKILL, and exits non-zero on signal', async () => {
+  function makeMockChild({ ignoreSigterm = false } = {}) {
+    const child = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.signals = [];
+    child.kill = sig => {
+      child.signals.push(sig);
+      if (sig === 'SIGTERM' && ignoreSigterm) return true;
+      child.signalCode = sig;
+      setImmediate(() => child.emit('exit', null, sig));
+      return true;
+    };
+    return child;
+  }
+
+  // 1. Initialization failure sends SIGTERM before rejecting
+  const failChild = makeMockChild();
+  const exitCodes = [];
+  await assert.rejects(
+    () => main({
+      role: 'web',
+      runPrepareWeb: () => true,
+      launch: () => failChild,
+      initAdmin: async () => { throw new Error('init boom'); },
+      onProcessExit: code => exitCodes.push(code),
+      registerSignals: false,
+      reloadTimeoutMs: 50,
+    }),
+    /init boom/
+  );
+  assert.deepEqual(failChild.signals, ['SIGTERM']);
+  assert.deepEqual(exitCodes, []);
+
+  // 2. First reload escalates SIGTERM -> SIGKILL if child does not exit in time, then relaunches
+  const stuckChild = makeMockChild({ ignoreSigterm: true });
+  const freshChild = makeMockChild();
+  let launches = 0;
+  let webCalls = 0;
+  const finalChild = await main({
+    role: 'web',
+    runPrepareWeb: () => (++webCalls > 1),
+    launch: () => (++launches === 1 ? stuckChild : freshChild),
+    initAdmin: async () => {},
+    onProcessExit: code => exitCodes.push(code),
+    registerSignals: false,
+    reloadTimeoutMs: 30,
+  });
+  assert.equal(finalChild, freshChild);
+  assert.deepEqual(stuckChild.signals, ['SIGTERM', 'SIGKILL']);
+
+  // 3. Unexpected signal exit of active child calls onProcessExit with non-zero code
+  freshChild.emit('exit', null, 'SIGTERM');
+  assert.deepEqual(exitCodes, [128 + os.constants.signals.SIGTERM]);
 });
 
 test('prepareMirrorAccess prefers managed mcnet-mirror over unmanaged custom instances', () => {

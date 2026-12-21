@@ -18,9 +18,14 @@ for file in .env.example mcnet.sh mcnet.py config/gateway/Caddyfile; do
 done
 chmod +x "$stage/mcnet.sh"
 mkdir -p config/gateway
-for file in .env.example mcnet.sh mcnet.py config/gateway/Caddyfile; do
+for file in .env.example mcnet.sh mcnet.py; do
   mv -f "$stage/$file" "$file"
 done
+if [ -e config/gateway/Caddyfile ]; then
+  mv -f "$stage/config/gateway/Caddyfile" config/gateway/Caddyfile.example
+else
+  mv -f "$stage/config/gateway/Caddyfile" config/gateway/Caddyfile
+fi
 rm -rf "$stage"
 trap - EXIT
 MCNET_SKIP_REFRESH=1 ./mcnet.sh update

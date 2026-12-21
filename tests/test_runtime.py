@@ -2,9 +2,10 @@ import importlib.util
 import io
 import json
 import os
-import re
 from pathlib import Path
+import re
 import tempfile
+import tomllib
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -209,7 +210,7 @@ class RuntimeTests(unittest.TestCase):
 
         with patch.object(r, 'get_json', return_value={'id': mojang_id.hex, 'name': 'Steve'}) as fetch:
             r.mode('online')
-        fetch.assert_called_once_with('https://api.mojang.com/users/profiles/minecraft/Steve')
+        fetch.assert_called_once_with('https://api.mojang.com/users/profiles/minecraft/Steve', missing=True)
         rendered = json.loads((r.SHARED / 'whitelist.json').read_text())
         self.assertEqual(rendered, [{'uuid': str(mojang_id), 'name': 'Steve'}])
         players = json.loads((r.SHARED / 'players.json').read_text())
@@ -307,5 +308,156 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 r.get_json(url, attempts=3)
         self.assertEqual(sleeps, [1, 2])
+
+    def test_get_json_handles_http_204_and_empty_body_without_json_decode_error(self):
+        class FakeResponse(io.BytesIO):
+            def __init__(self, body, status=200):
+                super().__init__(body)
+                self.status = status
+            def __enter__(self): return self
+            def __exit__(self, *args): self.close(); return False
+
+        url = 'https://api.mojang.com/users/profiles/minecraft/NoSuchPlayer'
+        with patch.object(r.urllib.request, 'urlopen', side_effect=lambda req, timeout=20: FakeResponse(b'', status=204)):
+            self.assertIsNone(r.get_json(url, missing=True))
+            with self.assertRaisesRegex(RuntimeError, 'HTTP 204'):
+                r.get_json(url, missing=False)
+
+        with patch.object(r.urllib.request, 'urlopen', side_effect=lambda req, timeout=20: FakeResponse(b'   ', status=200)):
+            self.assertIsNone(r.get_json(url, missing=True))
+            with self.assertRaisesRegex(RuntimeError, '空响应'):
+                r.get_json(url, missing=False)
+
+    def test_render_whitelist_prepare_server_and_whitelist_ops_skip_unresolved_offline_players(self):
+        alice_id = str(uuid.uuid4())
+        bedrock_id = str(uuid.UUID(int=2533274790000001))
+        offline_missing = r.offline_uuid('CrackedOnly')
+        offline_outage = r.offline_uuid('OutageUser')
+
+        r.SHARED.mkdir(parents=True, exist_ok=True)
+        (r.SHARED / 'whitelist.json').write_text(json.dumps([
+            {'uuid': alice_id, 'name': 'Alice'},
+            {'uuid': bedrock_id, 'name': '.BedrockUser'},
+            {'uuid': offline_missing, 'name': 'CrackedOnly'},
+            {'uuid': offline_outage, 'name': 'OutageUser'},
+        ]))
+        server = r.DATA / 'server'
+        server.mkdir(parents=True, exist_ok=True)
+
+        def fake_get_json(url, missing=False):
+            if url.endswith('/CrackedOnly'):
+                return None  # HTTP 404 / 204
+            if url.endswith('/OutageUser'):
+                raise RuntimeError('身份查询失败（timed out），白名单未改动')
+            raise AssertionError(f'unexpected url: {url}')
+
+        stderr_buf = io.StringIO()
+        with patch.object(r, 'get_json', side_effect=fake_get_json), patch('sys.stderr', stderr_buf):
+            r.prepare_server()
+        rendered = {e['name']: e['uuid'] for e in json.loads((r.SHARED / 'whitelist.json').read_text())}
+        self.assertEqual(rendered, {'Alice': alice_id, '.BedrockUser': bedrock_id})
+        self.assertIn('[warn]', stderr_buf.getvalue())
+        self.assertIn('CrackedOnly', stderr_buf.getvalue())
+        self.assertIn('OutageUser', stderr_buf.getvalue())
+
+        # whitelist remove and whitelist off must also succeed when an unresolvable offline player exists
+        (r.SHARED / 'players.json').write_text(json.dumps([
+            {'platform': 'java', 'name': 'Alice', 'online_uuid': alice_id},
+            {'platform': 'java', 'name': 'CrackedOnly', 'uuid': offline_missing},
+        ]))
+        (r.SHARED / 'whitelist.json').write_text(json.dumps([
+            {'uuid': alice_id, 'name': 'Alice'},
+            {'uuid': offline_missing, 'name': 'CrackedOnly'},
+        ]))
+        with patch.object(r, 'get_json', side_effect=fake_get_json), \
+                patch.object(r, 'reload_servers') as reload_mock, \
+                patch('sys.stderr', io.StringIO()):
+            r.whitelist('remove', 'java', 'Alice')
+            r.whitelist('off')
+        self.assertEqual(reload_mock.call_count, 2)
+        self.assertIn('WHITE_LIST=false', (r.HOST / '.env').read_text())
+
+    def test_set_field_and_prepare_proxy_preserve_toml_sections_and_escape_motd(self):
+        plugins = r.DATA / 'plugins'
+        plugins.mkdir(parents=True)
+        with zipfile.ZipFile(plugins / 'floodgate.jar', 'w') as z:
+            z.writestr('config.yml', 'username-prefix: "old"\nplayer-link:\n  require-link: true\n')
+
+        velocity = r.DATA / 'velocity.toml'
+        # Missing root online-mode / force-key-authentication / motd, plus a table section containing same-named key
+        velocity.write_text(
+            'config-version = "2.7"\n'
+            'bind = "0.0.0.0:25565"\n'
+            '\n'
+            '[servers]\n'
+            'main = "main:25565"\n'
+            '\n'
+            '[query]\n'
+            'enabled = false\n'
+            'online-mode = true\n',
+            encoding='utf-8',
+        )
+        tricky_motd = '<hover:show_text:"Hi \\"friend\\" \\\\ path">生电群组服</hover>'
+        with patch.dict(os.environ, ONLINE_MODE='false', MOTD_PROXY=tricky_motd):
+            r.prepare_proxy()
+
+        parsed = tomllib.loads(velocity.read_text(encoding='utf-8'))
+        self.assertIs(parsed['online-mode'], False)
+        self.assertIs(parsed['force-key-authentication'], False)
+        self.assertEqual(parsed['motd'], tricky_motd)
+        # Nested table key under [query] must NOT be overwritten or polluted by root insertions
+        self.assertIs(parsed['query']['online-mode'], True)
+        self.assertNotIn('motd', parsed['query'])
+        self.assertNotIn('force-key-authentication', parsed['query'])
+
+    def test_reload_servers_continues_after_rcon_auth_or_connection_error(self):
+        calls = []
+
+        def fake_rcon(service, command):
+            calls.append((service, command))
+            if service == 'main':
+                raise RuntimeError('RCON 密码验证失败')
+            if service == 'mirror':
+                raise ConnectionRefusedError('Connection refused')
+            return 'ok'
+
+        stderr_buf = io.StringIO()
+        with patch.object(r, 'rcon', side_effect=fake_rcon), patch('sys.stderr', stderr_buf):
+            failed = r.reload_servers(True)
+
+        self.assertEqual(failed, ['main', 'mirror'])
+        self.assertIn(('create', 'whitelist on'), calls)
+        self.assertIn(('create', 'whitelist reload'), calls)
+        self.assertIn('[warn]', stderr_buf.getvalue())
+        self.assertIn('main', stderr_buf.getvalue())
+
+    def test_write_json_mode_0600_and_update_env_single_write_preserves_inode(self):
+        secret_json = self.root / 'secret/config.json'
+        secret_json.parent.mkdir(parents=True)
+        secret_json.write_text('{"old": 1}\n')
+        secret_json.chmod(0o644)
+
+        r.write_json(secret_json, {'apikey': 'top-secret'}, mode=0o600)
+        self.assertEqual(secret_json.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(secret_json.read_text()), {'apikey': 'top-secret'})
+        self.assertEqual(list(secret_json.parent.glob('*.tmp')), [])
+
+        # update_env preserves inode (for single-file bind mount /mcnet-env) and enforces 0600
+        env_path = r.HOST / '.env'
+        env_path.chmod(0o644)
+        original_inode = env_path.stat().st_ino
+        r.update_env({'ONLINE_MODE': 'false', 'WHITE_LIST': 'false'})
+        self.assertEqual(env_path.stat().st_ino, original_inode)
+        self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
+        content = env_path.read_text()
+        self.assertIn('UNRELATED=value', content)
+        self.assertIn('ONLINE_MODE=false', content)
+        self.assertIn('WHITE_LIST=false', content)
+
+        # update_env creating a brand new .env sets 0600 immediately
+        env_path.unlink()
+        r.update_env({'ONLINE_MODE': 'true'})
+        self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(env_path.read_text(), 'ONLINE_MODE=true\n')
 
 if __name__ == '__main__': unittest.main()

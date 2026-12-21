@@ -26,8 +26,8 @@ class DockerError(RuntimeError):
 
 
 class Connection(http.client.HTTPConnection):
-    def __init__(self):
-        super().__init__('localhost', timeout=240)
+    def __init__(self, timeout=240):
+        super().__init__('localhost', timeout=timeout)
 
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -36,8 +36,11 @@ class Connection(http.client.HTTPConnection):
 
 
 class Docker:
-    def request(self, method, path, data=None, raw=False):
-        connection = Connection()
+    def _connect(self, timeout=240):
+        return Connection(timeout=timeout)
+
+    def request(self, method, path, data=None, raw=False, timeout=240):
+        connection = self._connect(timeout=timeout)
         try:
             body = json.dumps(data).encode() if data is not None else None
             connection.request(method, path, body, {'Content-Type': 'application/json'})
@@ -71,12 +74,30 @@ class Docker:
                 info = self.inspect(name)
                 if error.status != 409 or (info and info['State']['Running']): raise
 
-    def pull(self, image):
+    def pull(self, image, timeout=240):
         print('[pull] ' + image, flush=True)
-        payload = self.request('POST', '/images/create?' + urlencode({'fromImage': image}), raw=True)
-        for line in payload.splitlines():
-            item = json.loads(line)
-            if 'error' in item: raise RuntimeError(item['error'])
+        connection = self._connect(timeout=timeout)
+        try:
+            path = '/images/create?' + urlencode({'fromImage': image})
+            connection.request('POST', path, None, {'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            if response.status >= 400:
+                payload = response.read()
+                try: message = json.loads(payload)['message']
+                except (ValueError, KeyError): message = payload.decode(errors='replace')
+                raise DockerError(response.status, message)
+            while True:
+                line = response.readline()
+                if not line:
+                    break
+                text = line.strip()
+                if not text:
+                    continue
+                item = json.loads(text)
+                if 'error' in item:
+                    raise RuntimeError(item['error'])
+        finally:
+            connection.close()
 
     def image_id(self, image):
         return self.request('GET', '/images/' + quote(image, safe='') + '/json')['Id']
@@ -109,7 +130,7 @@ def read_env():
     for line in (ROOT / '.env').read_text().splitlines():
         if line.strip() and not line.lstrip().startswith('#') and '=' in line:
             key, value = line.split('=', 1)
-            result[key.strip()] = value
+            result[key.strip()] = value.strip()
     return result
 
 
@@ -193,7 +214,11 @@ class Manager:
         daemon = service == 'mcsm-daemon'
         data = self.env['MCNET_DATA_PATH']
         if daemon:
-            environment = self.env
+            environment = {
+                'MCNET_DATA_PATH': self.env['MCNET_DATA_PATH'],
+                'MCNET_NETWORK': self.env['MCNET_NETWORK'],
+                'TZ': self.env['TZ'],
+            }
             mounts = [(data + '/mcsm/daemon/data', '/opt/mcsmanager/daemon/data'),
                       (data + '/mcsm/daemon/logs', '/opt/mcsmanager/daemon/logs'),
                       (data, '/mcnet-data'), (data, data),
@@ -210,7 +235,8 @@ class Manager:
                     'RestartPolicy': {'Name': 'unless-stopped'}, 'NetworkMode': self.env['MCNET_NETWORK'],
                     'ExtraHosts': ['host.docker.internal:host-gateway'],
                     'Mounts': [{'Type': 'bind', 'Source': source, 'Target': target,
-                                'ReadOnly': target == '/mcnet-env'} for source, target in mounts] + self.timezone_mounts()}}
+                                'ReadOnly': target in ('/mcnet-env', '/mcnet-daemon-data')}
+                               for source, target in mounts] + self.timezone_mounts()}}
 
     def timezone_mounts(self):
         timezone = self.env['TZ']
@@ -219,7 +245,14 @@ class Manager:
                 for target in ('/etc/localtime', '/usr/share/zoneinfo/' + timezone)]
 
     def gateway_spec(self):
-        hostname = urlparse(self.env.get('MCSM_PUBLIC_URL') or '').hostname or 'localhost'
+        public_url = (self.env.get('MCSM_PUBLIC_URL') or '').strip()
+        if public_url:
+            parsed = urlparse(public_url)
+            if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+                raise ValueError('MCSM_PUBLIC_URL 必须以 http:// 或 https:// 开头并包含有效主机名')
+            hostname = parsed.hostname
+        else:
+            hostname = 'localhost'
         return {'Image': 'caddy:2-alpine', 'Env': ['MCSM_HOST=' + hostname, 'TZ=' + self.env['TZ']],
                 'ExposedPorts': {'80/tcp': {}, '443/tcp': {}, '443/udp': {}}, 'HostConfig': {
                     'RestartPolicy': {'Name': 'unless-stopped'}, 'NetworkMode': self.env['MCNET_NETWORK'],
@@ -244,7 +277,17 @@ class Manager:
         if not existing or not existing['State']['Running']:
             self.docker.request('POST', '/containers/' + quote(name, safe='') + '/start')
 
+    def require_daemon(self, services=()):
+        daemon = self.docker.inspect('mcnet-mcsm-daemon')
+        if not daemon or not daemon.get('State', {}).get('Running'):
+            raise RuntimeError('mcsm-daemon 未运行，无法通过面板重建游戏服；请先执行 up 启动面板')
+        if services:
+            self.control('status', services)
+
     def stop_game(self, service):
+        daemon = self.docker.inspect('mcnet-mcsm-daemon')
+        if not daemon or not daemon.get('State', {}).get('Running'):
+            raise RuntimeError('mcsm-daemon 未运行，已取消删除游戏服容器 ' + service)
         name = 'mcnet-' + service
         self.docker.stop(name)
         self.docker.remove(name)
@@ -336,16 +379,19 @@ class Manager:
                     print('mcsm-daemon: 未运行，已跳过面板同步；下次启动时自动应用')
             return
         if any(s not in SERVICES for s in args): raise ValueError('未知服务')
-        games = [s for s in (args or GAMES) if s in GAMES]
+        games = list(dict.fromkeys(s for s in (args or GAMES) if s in GAMES))
         if command in ('up', 'update'): self.up(games, pull=command == 'update')
         elif command == 'restart':
+            if games:
+                self.require_daemon(games)
             for service in games: self.stop_game(service); self.start_game(service)
-            for service in args:
-                if service in (*PANELS, 'gateway'):
-                    self.docker.request('POST', '/containers/' + quote('mcnet-' + service, safe='') + '/restart?t=30')
+            for service in dict.fromkeys(s for s in args if s in (*PANELS, 'gateway')):
+                self.docker.request('POST', '/containers/' + quote('mcnet-' + service, safe='') + '/restart?t=30')
             self.status()
         elif command == 'down':
-            for service in (*reversed(GAMES), 'gateway', 'mcsm-web', 'mcsm-daemon'):
+            order = (*reversed(GAMES), 'gateway', 'mcsm-web', 'mcsm-daemon')
+            targets = [s for s in order if s in set(args)] if args else list(order)
+            for service in targets:
                 self.docker.stop('mcnet-' + service)
         elif command == 'ps': self.status()
         else: raise ValueError('未知命令: ' + command)

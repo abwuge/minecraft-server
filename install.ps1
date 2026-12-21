@@ -20,7 +20,12 @@ try {
     }
     New-Item -ItemType Directory -Force 'config/gateway' | Out-Null
     foreach ($file in $files) {
-        Move-Item -Force (Join-Path $stage $file) $file
+        $dest = if ($file -eq 'config/gateway/Caddyfile' -and (Test-Path $file)) {
+            'config/gateway/Caddyfile.example'
+        } else {
+            $file
+        }
+        Move-Item -Force (Join-Path $stage $file) $dest
     }
 } finally {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }

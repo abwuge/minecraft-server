@@ -12,6 +12,7 @@ import re
 import socket
 import struct
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -31,11 +32,32 @@ def boolean(value):
     return str(value).lower() == 'true'
 
 
-def write_json(path, value):
+def write_json(path, value, mode=None):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + '.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n')
-    temp.replace(path)
+    content = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    temp = Path(tmp_name)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is None:
+            umask = os.umask(0o077)
+            os.umask(umask)
+            temp.chmod(0o666 & ~umask)
+        else:
+            temp.chmod(mode)
+        temp.replace(path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        temp.unlink(missing_ok=True)
+        raise
 
 
 @contextmanager
@@ -46,16 +68,41 @@ def whitelist_lock():
         yield
 
 
-def set_field(path, key, value, separator='='):
-    text = path.read_text() if path.exists() else ''
-    pattern = rf'(?m)^\s*{re.escape(key)}\s*{re.escape(separator)}[^\n]*$'
+def _set_field_text(text, key, value, separator='=', toml_root=False):
     replacement = f'{key}{separator}{value}'
+    if toml_root:
+        lines = text.splitlines()
+        section_idx = next((i for i, line in enumerate(lines) if re.match(r'^\s*\[', line)), len(lines))
+        head = lines[:section_idx]
+        tail = lines[section_idx:]
+        key_re = re.compile(rf'^\s*{re.escape(key)}\s*=')
+        replaced = False
+        for idx, line in enumerate(head):
+            if key_re.match(line):
+                head[idx] = replacement
+                replaced = True
+        if not replaced:
+            while head and not head[-1].strip():
+                head.pop()
+            head.append(replacement)
+            if tail:
+                head.append('')
+        return '\n'.join(head + tail) + '\n'
+    pattern = rf'(?m)^\s*{re.escape(key)}\s*{re.escape(separator)}[^\n]*$'
     if re.search(pattern, text):
-        text = re.sub(pattern, lambda _: replacement, text)
-    else:
-        text = text.rstrip() + '\n' + replacement + '\n'
+        return re.sub(pattern, lambda _: replacement, text)
+    stripped = text.rstrip()
+    return (stripped + '\n' if stripped else '') + replacement + '\n'
+
+
+def set_field(path, key, value, separator='=', toml_root=None):
+    path = Path(path)
+    if toml_root is None:
+        toml_root = path.suffix.lower() == '.toml'
+    text = path.read_text() if path.exists() else ''
+    updated = _set_field_text(text, key, value, separator=separator, toml_root=toml_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(updated)
 
 
 def set_yaml(path, keys, value):
@@ -84,8 +131,11 @@ def set_yaml(path, keys, value):
 
 def prepare_proxy():
     online = boolean(os.environ.get('ONLINE_MODE', 'true'))
-    set_field(DATA / 'velocity.toml', 'online-mode', str(online).lower(), ' = ')
-    set_field(DATA / 'velocity.toml', 'force-key-authentication', str(online).lower(), ' = ')
+    velocity = DATA / 'velocity.toml'
+    set_field(velocity, 'online-mode', str(online).lower(), ' = ')
+    set_field(velocity, 'force-key-authentication', str(online).lower(), ' = ')
+    if 'MOTD_PROXY' in os.environ:
+        set_field(velocity, 'motd', json.dumps(os.environ['MOTD_PROXY'], ensure_ascii=False), ' = ')
     geyser = DATA / 'plugins/Geyser-Velocity/config.yml'
     if not geyser.exists():
         geyser.parent.mkdir(parents=True, exist_ok=True)
@@ -159,8 +209,18 @@ def render_whitelist(players, online):
                 player.pop('online_uuid', None)
             identity = online_id if online else offline_uuid(player['name'])
             if not identity:
-                profile = get_json('https://api.mojang.com/users/profiles/minecraft/' +
-                                   urllib.parse.quote(player['name'], safe=''))
+                try:
+                    profile = get_json(
+                        'https://api.mojang.com/users/profiles/minecraft/' +
+                        urllib.parse.quote(player['name'], safe=''),
+                        missing=True,
+                    )
+                except RuntimeError as error:
+                    print(f"[warn] 跳过未解析的 Java 玩家 {player['name']}（{error}）", file=sys.stderr)
+                    continue
+                if not isinstance(profile, dict) or not profile.get('id') or not profile.get('name'):
+                    print(f"[warn] 跳过无正版账号的 Java 玩家 {player['name']}", file=sys.stderr)
+                    continue
                 identity = str(uuid.UUID(profile['id']))
                 player['online_uuid'] = identity
                 player['name'] = profile['name']
@@ -235,7 +295,8 @@ def prepare_mirror(connection_path=Path('/mcnet-mirror/connection.json')):
             match = re.search(r'(?m)^level-name=(.+)$', props.read_text()) if props.exists() else None
             sync['world'] = [match.group(1).strip() if match else 'world']
     if changed or json.dumps(config) != original:
-        write_json(path, config)
+        write_json(path, config, mode=0o600)
+    elif path.exists() and (path.stat().st_mode & 0o777) != 0o600:
         path.chmod(0o600)
 
 
@@ -269,9 +330,20 @@ def get_json(url, missing=False, attempts=HTTP_ATTEMPTS):
     for attempt in range(attempts):
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
-                if missing and response.status == 204:
-                    return None
-                return json.load(response)
+                status = getattr(response, 'status', 200)
+                if status == 204:
+                    if missing:
+                        return None
+                    raise RuntimeError('身份查询失败（HTTP 204），白名单未改动')
+                body = response.read()
+                if not body or not body.strip():
+                    if missing:
+                        return None
+                    raise RuntimeError(f'身份查询失败（空响应，HTTP {status}），白名单未改动')
+                try:
+                    return json.loads(body.decode('utf-8'))
+                except (UnicodeDecodeError, ValueError) as error:
+                    raise RuntimeError(f'身份查询失败（响应解析失败: {error}），白名单未改动') from None
         except urllib.error.HTTPError as error:
             code = error.code
             error.close()
@@ -367,16 +439,43 @@ def reload_servers(enabled=None):
             print(f'{service}: 白名单已同步')
         except OSError as error:
             # 已停止的子服会在下一次启动时读取共享白名单。
-            print(f'{service}: 下次启动时应用（{error.strerror or type(error).__name__}）')
+            print(f'{service}: 下次启动时应用（{error.strerror or str(error) or type(error).__name__}）')
+            failed.append(service)
+        except RuntimeError as error:
+            print(f'[warn] {service}: RCON 同步失败，下次启动时应用（{error}）', file=sys.stderr)
             failed.append(service)
     return failed
 
 
 def update_env(values):
     path = HOST / '.env'
-    for key, value in values.items():
-        set_field(path, key, value)
-    path.chmod(0o600)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 宿主机 .env 以单文件 bind mount 挂载到 mcnet-mcsm-daemon:/mcnet-env，
+    # 必须原地单次写盘以保持 inode 稳定，同时避免循环截断与 0644 权限暴露。
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.fchmod(fd, 0o600)
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        text = b''.join(chunks).decode('utf-8')
+        for key, value in values.items():
+            text = _set_field_text(text, key, value)
+        data = text.encode('utf-8')
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            written += os.write(fd, view[written:])
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def whitelist(action, platform=None, name=None, xuid=None):

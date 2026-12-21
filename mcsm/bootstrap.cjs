@@ -1,18 +1,39 @@
 // 在面板进程启动前准备节点和实例；现有管理员及其它实例保留。
 'use strict';
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 
 const roles = ['main', 'mirror', 'create', 'proxy'];
+const APP_ARGS = ['--max-old-space-size=8192', 'app.js'];
 const identifier = name => crypto.createHash('md5').update('mcnet:' + name).digest('hex');
 function read(file, fallback = {}) {
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback;
 }
 function write(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2), { mode: 0o600 });
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const temp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  const data = JSON.stringify(value, null, 2);
+  let fd;
+  try {
+    fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    fs.writeFileSync(fd, data, 'utf8');
+    fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temp, file);
+    fs.chmodSync(file, 0o600);
+  } catch (error) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { fs.rmSync(temp, { force: true }); } catch {}
+    throw error;
+  }
 }
 
 function deploymentEnv(file = '/mcnet-env') {
@@ -158,51 +179,115 @@ function credentials() {
   return value;
 }
 
-async function initializeAdmin() {
-  const url = 'http://127.0.0.1:23333/api/auth/';
-  for (let attempt = 0; attempt < 60; attempt++) {
+function exitCodeFor(code, signal) {
+  if (typeof code === 'number') return code;
+  if (signal && os.constants.signals && typeof os.constants.signals[signal] === 'number') {
+    return 128 + os.constants.signals[signal];
+  }
+  return 1;
+}
+
+function stopChild(child, timeoutMs = 15000) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    let hardTimer;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (hardTimer) clearTimeout(hardTimer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      hardTimer = setTimeout(finish, Math.min(2000, Math.max(50, timeoutMs)));
+      hardTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+    child.once('exit', finish);
+    try { child.kill('SIGTERM'); } catch { finish(); }
+  });
+}
+
+async function initializeAdmin(options = {}) {
+  const {
+    baseUrl = 'http://127.0.0.1:23333/api/auth/',
+    fetchImpl = fetch,
+    timeoutMs = 5000,
+    maxAttempts = 60,
+    retryDelayMs = 1000,
+    credentialsFile = 'data/mcnet-credentials.json',
+    sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  } = options;
+  const admin = credentials();
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const status = await (await fetch(url + 'status')).json();
+      const status = await (await fetchImpl(baseUrl + 'status', {
+        signal: AbortSignal.timeout(timeoutMs)
+      })).json();
       if (status.status !== 200) throw new Error('Panel is not ready');
       if (status.data.isInstall) return;
-      const admin = credentials();
-      const result = await (await fetch(url + 'install', { method: 'POST',
+      const result = await (await fetchImpl(baseUrl + 'install', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-        body: JSON.stringify(admin) })).json();
+        body: JSON.stringify(admin),
+        signal: AbortSignal.timeout(timeoutMs)
+      })).json();
       if (result.status !== 200) throw new Error('Administrator initialization failed');
-      write('data/mcnet-credentials.json', admin);
+      write(credentialsFile, admin);
       console.log('[mcnet] 管理员已初始化；凭据保存在 data/mcsm/web/data/mcnet-credentials.json');
       return;
     } catch (error) {
-      if (attempt === 59) throw error;
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (attempt === maxAttempts - 1) throw error;
+      await sleep(retryDelayMs);
     }
   }
 }
 
-async function main() {
-  const role = process.argv[2];
+async function main(options = {}) {
+  const {
+    role = process.argv[2],
+    launch = () => spawn(process.execPath, APP_ARGS, { stdio: 'inherit' }),
+    initAdmin = initializeAdmin,
+    runPrepareDaemon = prepareDaemon,
+    runPrepareWeb = prepareWeb,
+    reloadTimeoutMs = 15000,
+    onProcessExit = code => process.exit(code),
+    registerSignals = true,
+  } = options;
   let mirrorReady = true;
-  if (role === 'daemon') prepareDaemon();
-  else if (role === 'web') mirrorReady = prepareWeb();
+  if (role === 'daemon') runPrepareDaemon();
+  else if (role === 'web') mirrorReady = runPrepareWeb();
   else throw new Error('Expected web or daemon');
-  const launch = () => spawn(process.execPath, ['app.js', '--max-old-space-size=8192'], { stdio: 'inherit' });
   let child = launch();
   let reloading = false;
-  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => child.kill(signal));
-  const onExit = code => { if (!reloading) process.exit(code ?? 0); };
+  if (registerSignals) {
+    for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => child.kill(signal));
+  }
+  const onExit = (code, signal) => { if (!reloading) onProcessExit(exitCodeFor(code, signal)); };
   child.on('exit', onExit);
   if (role === 'web') {
-    await initializeAdmin();
-    if (!mirrorReady) {
+    try {
+      await initAdmin();
+      if (!mirrorReady) {
+        reloading = true;
+        await stopChild(child, reloadTimeoutMs);
+        if (!runPrepareWeb()) throw new Error('Mirror API account initialization failed');
+        reloading = false;
+        child = launch();
+        child.on('exit', onExit);
+      }
+    } catch (error) {
       reloading = true;
-      await new Promise(resolve => { child.once('exit', resolve); child.kill('SIGTERM'); });
-      if (!prepareWeb()) throw new Error('Mirror API account initialization failed');
-      reloading = false;
-      child = launch();
-      child.on('exit', onExit);
+      await stopChild(child, reloadTimeoutMs);
+      throw error;
     }
   }
+  return child;
 }
-module.exports = { prepareDaemon, prepareWeb, prepareMirrorAccess, identifier, credentials, gameConfig, deploymentEnv };
+module.exports = {
+  APP_ARGS, prepareDaemon, prepareWeb, prepareMirrorAccess, identifier, credentials,
+  gameConfig, deploymentEnv, write, exitCodeFor, stopChild, initializeAdmin, main
+};
 if (require.main === module) main().catch(error => { console.error(error.message); process.exit(1); });
