@@ -82,6 +82,14 @@ Invoke-WebRequest https://raw.githubusercontent.com/abwuge/minecraft-server/main
 
 使用 `./mcnet.sh console main` 进入主服控制台，支持 Minecraft 和 MCDR 的 `!!` 命令。退出时依次按 `Ctrl+P`、`Ctrl+Q`。`console proxy`、`console mirror` 和 `console create` 同样可用。
 
+只需执行单条 Minecraft 命令而无需进入交互控制台时，使用 `rcon`（支持 `main`、`mirror`、`create` 或 `all`，默认清理回执中的 `§` 颜色控制符，传入 `--raw` 保留原始回执）：
+
+```bash
+./mcnet.sh rcon main list
+./mcnet.sh rcon all save-all
+./mcnet.sh rcon main --raw tps
+```
+
 ### 在线、离线与基岩版认证
 
 默认在线模式：Java 验证正版账号，白名单开启。离线模式关闭 Java 正版验证，默认关闭白名单。基岩版在两种模式下均使用 Xbox/Floodgate 认证，默认无需绑定 Java 账号。Geyser 认证方式、Floodgate 绑定要求和密钥路径由镜像启动流程自动设置。
@@ -156,18 +164,29 @@ mcnet/
 
 ## 日常管理与更新
 
-在部署目录执行：
+在部署目录执行（Windows PowerShell 使用 `.\mcnet.ps1` 替换 `./mcnet.sh`，参数一致）：
 
 ```bash
 ./mcnet.sh help
 ./mcnet.sh ps
+./mcnet.sh ps --json
+./mcnet.sh doctor
+./mcnet.sh doctor --json
+./mcnet.sh versions
+./mcnet.sh rcon main list
+./mcnet.sh rcon all save-all
 ./mcnet.sh logs proxy
-./mcnet.sh logs main
+./mcnet.sh logs main --no-follow --tail=50
+./mcnet.sh logs main --since 10m
 ./mcnet.sh restart
 ./mcnet.sh down
 ```
 
-`restart` 通过原生实例重启服务；`up` 应用配置并启动服务。镜像更新会重建对应容器，期间玩家连接会中断。
+- `ps` 展示容器状态、健康检查、MCSManager 中文实例状态、CPU/内存用量及宿主机端口映射；`ps --json` 输出结构化 JSON 供脚本或监控集成。
+- `doctor` 只读体检 `.env` 密钥与布尔配置、Docker 网络、7 个服务容器健康状态、`mcsm-daemon` 面板连接、镜像服联动凭据及共享白名单，并给出修复建议；存在失败项时返回非零退出码（仅告警返回 0），支持 `--json`。
+- `logs` 默认查看 `proxy` 并使用 `-f --tail=200`；会校验服务名，支持 `--no-follow` 仅输出近期日志并透传 `--tail`、`--since` 等原生 `docker logs` 参数。
+- `rcon` 通过 Docker 内网连接子服 `25575` 端口执行单条命令，无需 `docker attach`；支持单子服与 `all` 批量执行。
+- `restart` 通过原生实例重启服务；`up` 应用配置并启动服务。镜像更新会重建对应容器，期间玩家连接会中断。
 
 ### 更新安装文件和全部服务镜像
 
@@ -190,12 +209,12 @@ GitHub Actions 负责构建、发布镜像，服务器执行上述命令后才�
 ### 查看实际版本
 
 ```bash
-docker exec mcnet-main cat /opt/server/mods.resolved.json
-docker exec mcnet-proxy cat /opt/proxy/plugins.resolved.json
-docker exec mcnet-proxy cat /opt/velocity.version
+./mcnet.sh versions
+./mcnet.sh versions main proxy
+./mcnet.sh versions --json
 ```
 
-解析结果记录 Minecraft、Fabric 和各 Mod／插件的版本。结合启动日志确认实际加载情况；用户手动放入的插件可能覆盖镜像内的同名文件。
+`versions` 直接读取运行中容器内的 `/opt/server/mods.resolved.json`、`/opt/server/mcdr-plugins.resolved.json`、`/opt/proxy/plugins.resolved.json` 与 `/opt/velocity.version`，汇总输出 Minecraft、Fabric、MCDR、Velocity 及各 Mod／插件版本，未运行的容器或缺失文件会自动降级提示。结合启动日志确认实际加载情况；用户手动放入的插件可能覆盖镜像内的同名文件。
 
 ## Mod、插件与版本选择
 

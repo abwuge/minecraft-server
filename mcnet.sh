@@ -80,11 +80,13 @@ _image() {
   python3 - <<'PYIMAGE'
 from pathlib import Path
 values = {}
-for line in Path('.env').read_text().splitlines():
-    s = line.strip()
-    if s and not s.startswith('#') and '=' in s:
-        k, v = s.split('=', 1)
-        values[k.strip()] = v.strip()
+p = Path('.env')
+if p.exists():
+    for line in p.read_text().splitlines():
+        s = line.strip()
+        if s and not s.startswith('#') and '=' in s:
+            k, v = s.split('=', 1)
+            values[k.strip()] = v.strip()
 print(values.get('IMAGE_PROXY') or f"ghcr.io/{values.get('GHCR_OWNER') or 'abwuge'}/mc-proxy:{values.get('IMAGE_TAG') or 'latest'}")
 PYIMAGE
 }
@@ -111,17 +113,25 @@ _network() {
   python3 - <<'PYNET'
 from pathlib import Path
 values = {}
-for line in Path('.env').read_text().splitlines():
-    s = line.strip()
-    if s and not s.startswith('#') and '=' in s:
-        k, v = s.split('=', 1)
-        values[k.strip()] = v.strip()
+p = Path('.env')
+if p.exists():
+    for line in p.read_text().splitlines():
+        s = line.strip()
+        if s and not s.startswith('#') and '=' in s:
+            k, v = s.split('=', 1)
+            values[k.strip()] = v.strip()
 print(values.get('MCNET_NETWORK') or 'mcnet')
 PYNET
 }
 _manager() {
-  _init
-  local network
+  local quiet_init=0 arg network
+  for arg in "$@"; do
+    if [ "$arg" = --json ]; then
+      quiet_init=1
+      break
+    fi
+  done
+  if [ "$quiet_init" -eq 1 ]; then _init >/dev/null; else _init; fi
   network="$(_network)"
   docker network inspect "$network" >/dev/null 2>&1 || docker network create "$network" >/dev/null
   if [ "$1" = update ]; then docker pull "$(_image)"; fi
@@ -130,6 +140,91 @@ _manager() {
     -v "$PWD:/mcnet-host" -v "$PWD/data/whitelist:/whitelist" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     --entrypoint python3 "$(_image)" /mcnet-host/mcnet.py "$@"
+}
+_manager_ro() {
+  local network
+  local -a docker_args=(run --rm)
+  network="$(_network)"
+  if docker network inspect "$network" >/dev/null 2>&1; then
+    docker_args+=(--network "$network")
+  fi
+  if [ -f .env ]; then
+    docker_args+=(--env-file .env)
+  fi
+  docker_args+=(
+    -e "MCNET_HOST_TIMEZONE=$(_timezone)"
+    -v "$PWD:/mcnet-host"
+    -v /var/run/docker.sock:/var/run/docker.sock
+    --entrypoint python3 "$(_image)" /mcnet-host/mcnet.py "$@"
+  )
+  docker "${docker_args[@]}"
+}
+_is_valid_service() {
+  case "$1" in
+    proxy|main|mirror|create|mcsm-web|mcsm-daemon|gateway) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+_logs() {
+  local service="" follow=1 has_tail=0
+  local -a extra=() docker_args=(logs)
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-follow)
+        follow=0
+        shift
+        ;;
+      -f|--follow)
+        follow=1
+        shift
+        ;;
+      --tail|-n)
+        has_tail=1
+        extra+=("$1")
+        shift
+        if [ "$#" -gt 0 ]; then
+          extra+=("$1")
+          shift
+        fi
+        ;;
+      --tail=*|-n*)
+        has_tail=1
+        extra+=("$1")
+        shift
+        ;;
+      --since|--until)
+        extra+=("$1")
+        shift
+        if [ "$#" -gt 0 ]; then
+          extra+=("$1")
+          shift
+        fi
+        ;;
+      -*)
+        extra+=("$1")
+        shift
+        ;;
+      *)
+        if [ -z "$service" ]; then
+          if ! _is_valid_service "$1"; then
+            echo "[error] 未知服务: $1（有效服务: proxy、main、mirror、create、mcsm-web、mcsm-daemon、gateway）" >&2
+            exit 1
+          fi
+          service="$1"
+        else
+          echo "[error] 多余的位置参数: $1（有效服务: proxy、main、mirror、create、mcsm-web、mcsm-daemon、gateway）" >&2
+          exit 1
+        fi
+        shift
+        ;;
+    esac
+  done
+  service="${service:-proxy}"
+  if [ "$follow" -eq 1 ]; then docker_args+=(-f); fi
+  if [ "$has_tail" -eq 0 ]; then docker_args+=(--tail=200); fi
+  if [ "${#extra[@]}" -gt 0 ]; then docker_args+=("${extra[@]}"); fi
+  docker_args+=("mcnet-$service")
+  docker "${docker_args[@]}"
 }
 _MCNET_REFRESH_STAGE=""
 _cleanup_refresh() {
@@ -181,22 +276,26 @@ case "$CMD" in
   help)
     cat <<'EOF'
 用法: ./mcnet.sh 命令 [子命令]
-  init                     初始化 .env
-  up [服务]                应用配置并通过 MCSManager 启动容器
-  down [服务]              停止指定或全部服务，保留数据
-  restart [服务]           重启服务
-  ps                       查看容器和面板状态
-  logs [服务]              跟随日志，默认 proxy
-  console 服务             进入控制台；Ctrl+P、Ctrl+Q 退出
+  init                                      初始化 .env
+  up [服务]                                 应用配置并通过 MCSManager 启动容器
+  down [服务]                               停止指定或全部服务，保留数据
+  restart [服务]                            重启服务
+  ps [--json]                               查看容器、健康状态、资源与面板状态
+  logs [服务] [--no-follow] [docker参数...] 查看日志，默认 proxy（-f --tail=200）
+  console 服务                              进入控制台；Ctrl+P、Ctrl+Q 退出
+  rcon [--raw] <main|mirror|create|all> <命令...>  向子服执行单条 RCON 命令
+  versions [服务...] [--json]               查看运行中的游戏版本与 Mod/插件清单
+  doctor [--json]                           只读体检配置、容器、面板与白名单状态
   mode online|offline|status
   whitelist list|add|remove|on|off|sync
-  update [服务]            下载脚本和镜像并更新；原安装命令也可更新
-  clean-data               删除全部游戏与面板数据（需输入 YES）
+  update [服务]                             下载脚本和镜像并更新；原安装命令也可更新
+  clean-data                                删除全部游戏与面板数据（需输入 YES）
 服务: proxy、main、mirror、create、mcsm-web、mcsm-daemon、gateway
 EOF
     ;;
   init) _init ;;
   up|down|restart|ps|mode|whitelist) _manager "$CMD" "$@" ;;
+  rcon|versions|doctor) _manager_ro "$CMD" "$@" ;;
   update)
     if [ "${MCNET_SKIP_REFRESH:-0}" != 1 ]; then
       _refresh
@@ -204,7 +303,7 @@ EOF
     fi
     _manager update "$@"
     ;;
-  logs) docker logs -f --tail=200 "mcnet-${1:-proxy}" ;;
+  logs) _logs "$@" ;;
   console)
     [ "$#" -eq 1 ] || { echo '用法: console 服务' >&2; exit 1; }
     docker attach "mcnet-$1" ;;
