@@ -5,8 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
-  APP_ARGS, prepareDaemon, prepareWeb, credentials, gameConfig, deploymentEnv,
-  write, exitCodeFor, stopChild, initializeAdmin, main
+  APP_ARGS, appArgsFor, patchXhrAcceptEncoding, prepareDaemon, prepareWeb, credentials, gameConfig,
+  deploymentEnv, write, exitCodeFor, stopChild, initializeAdmin, main
 } = require('../mcsm/bootstrap.cjs');
 const {managedService, normalizeServices, selectManagedInstances, formatStatus} = require('../mcsm/control.cjs');
 const {EventEmitter} = require('node:events');
@@ -344,3 +344,66 @@ test('prepareMirrorAccess prefers managed mcnet-mirror over unmanaged custom ins
     assert.notEqual(connection.uuid, '001-custom-prefixed');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('appArgsFor preloads bootstrap only for web role and patchXhrAcceptEncoding handles polling XHR and gzip responses', async () => {
+  const { Readable } = require('node:stream');
+  const zlib = require('node:zlib');
+
+  const webArgs = appArgsFor('web');
+  assert.equal(webArgs[0], '--max-old-space-size=8192');
+  assert.equal(webArgs[1], '--require');
+  assert.ok(webArgs[2].endsWith(path.join('mcsm', 'bootstrap.cjs')));
+  assert.equal(webArgs[3], 'app.js');
+  assert.deepEqual(appArgsFor('daemon'), APP_ARGS);
+
+  const seen = [];
+  const fakeMod = {
+    request(opts, cb) {
+      seen.push(opts);
+      if (typeof cb === 'function') {
+        const gzipped = opts.path === '/gzip';
+        const payload = gzipped ? zlib.gzipSync(Buffer.from('40{"sid":"ok"}')) : Buffer.from('40{"sid":"plain"}');
+        const res = Readable.from([payload]);
+        res.statusCode = 200;
+        res.statusMessage = 'OK';
+        res.httpVersion = '1.1';
+        res.headers = gzipped ? { 'content-encoding': 'gzip', 'content-type': 'text/plain' } : { 'content-type': 'text/plain' };
+        cb(res);
+      }
+      return {};
+    }
+  };
+
+  patchXhrAcceptEncoding([fakeMod]);
+  patchXhrAcceptEncoding([fakeMod]); // idempotent
+
+  // 1. node-XMLHttpRequest without Accept-Encoding gets header added and gzip decoded
+  const readStream = s => new Promise((resolve, reject) => {
+    const chunks = [];
+    s.on('data', c => chunks.push(c));
+    s.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    s.on('error', reject);
+  });
+
+  let gzipRes;
+  fakeMod.request({ path: '/gzip', headers: { 'User-Agent': 'node-XMLHttpRequest', Accept: '*/*' } }, r => { gzipRes = r; });
+  assert.equal(seen[0].headers['Accept-Encoding'], 'gzip, deflate');
+  assert.equal(gzipRes.headers['content-encoding'], undefined);
+  assert.equal(gzipRes.statusCode, 200);
+  assert.equal(await readStream(gzipRes), '40{"sid":"ok"}');
+
+  // 2. Uncompressed response passes through untouched
+  let plainRes;
+  fakeMod.request({ path: '/plain', headers: { 'User-Agent': 'node-XMLHttpRequest' } }, r => { plainRes = r; });
+  assert.equal(seen[1].headers['Accept-Encoding'], 'gzip, deflate');
+  assert.equal(await readStream(plainRes), '40{"sid":"plain"}');
+
+  // 3. Existing Accept-Encoding and non-XHR requests are left untouched
+  fakeMod.request({ path: '/existing', headers: { 'User-Agent': 'node-XMLHttpRequest', 'accept-encoding': 'br' } });
+  assert.equal(seen[2].headers['accept-encoding'], 'br');
+  assert.equal(seen[2].headers['Accept-Encoding'], undefined);
+
+  fakeMod.request({ path: '/other', headers: { 'User-Agent': 'mcnet-test' } });
+  assert.equal(seen[3].headers['Accept-Encoding'], undefined);
+});
+

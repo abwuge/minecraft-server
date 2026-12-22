@@ -4,10 +4,61 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const http = require('node:http');
+const https = require('node:https');
+const zlib = require('node:zlib');
 const { spawn } = require('node:child_process');
 
 const roles = ['main', 'mirror', 'create', 'proxy'];
 const APP_ARGS = ['--max-old-space-size=8192', 'app.js'];
+
+function appArgsFor(role) {
+  return role === 'web'
+    ? ['--max-old-space-size=8192', '--require', __filename, 'app.js']
+    : [...APP_ARGS];
+}
+
+// COMPAT: MCSManager 面板端内置的 socket.io-client / xmlhttprequest-ssl 发起 Engine.IO
+// polling 请求时不带 Accept-Encoding 头；经 Tencent EdgeOne 等 CDN 回源公网 443 时，
+// 无压缩头的 polling 响应会被 CDN 吞掉 40 握手确认包，导致节点 6 秒认证超时离线。
+// 当上游面板改用纯 websocket 或为 polling 请求补齐 Accept-Encoding 后可移除此兼容层。
+function patchXhrAcceptEncoding(modules = [http, https]) {
+  for (const mod of modules) {
+    if (!mod || typeof mod.request !== 'function' || mod.request.__mcnetXhrPatched) continue;
+    const origRequest = mod.request;
+    const wrapped = function patchedRequest(opts, cb, ...rest) {
+      if (opts && typeof opts === 'object' && !(opts instanceof URL) && opts.headers && typeof opts.headers === 'object') {
+        const keys = Object.keys(opts.headers);
+        const uaKey = keys.find(k => k.toLowerCase() === 'user-agent');
+        const aeKey = keys.find(k => k.toLowerCase() === 'accept-encoding');
+        if (uaKey && opts.headers[uaKey] === 'node-XMLHttpRequest' && !aeKey) {
+          opts = { ...opts, headers: { ...opts.headers, 'Accept-Encoding': 'gzip, deflate' } };
+          if (typeof cb === 'function') {
+            const origCb = cb;
+            cb = function patchedResponse(res) {
+              const enc = String((res.headers && res.headers['content-encoding']) || '').trim().toLowerCase();
+              if (enc === 'gzip' || enc === 'deflate' || enc === 'br') {
+                const decompressor = enc === 'br' ? zlib.createBrotliDecompress() : zlib.createUnzip();
+                res.on('error', err => decompressor.destroy(err));
+                const stream = res.pipe(decompressor);
+                stream.statusCode = res.statusCode;
+                stream.statusMessage = res.statusMessage;
+                stream.httpVersion = res.httpVersion;
+                stream.headers = { ...res.headers };
+                delete stream.headers['content-encoding'];
+                return origCb.call(this, stream);
+              }
+              return origCb.call(this, res);
+            };
+          }
+        }
+      }
+      return origRequest.call(this, opts, cb, ...rest);
+    };
+    wrapped.__mcnetXhrPatched = true;
+    mod.request = wrapped;
+  }
+}
 const identifier = name => crypto.createHash('md5').update('mcnet:' + name).digest('hex');
 function read(file, fallback = {}) {
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback;
@@ -248,7 +299,10 @@ async function initializeAdmin(options = {}) {
 async function main(options = {}) {
   const {
     role = process.argv[2],
-    launch = () => spawn(process.execPath, APP_ARGS, { stdio: 'inherit' }),
+    launch = () => spawn(process.execPath, appArgsFor(role), {
+      stdio: 'inherit',
+      env: role === 'web' ? { ...process.env, MCNET_XHR_ACCEPT_ENCODING: '1' } : process.env,
+    }),
     initAdmin = initializeAdmin,
     runPrepareDaemon = prepareDaemon,
     runPrepareWeb = prepareWeb,
@@ -287,7 +341,11 @@ async function main(options = {}) {
   return child;
 }
 module.exports = {
-  APP_ARGS, prepareDaemon, prepareWeb, prepareMirrorAccess, identifier, credentials,
-  gameConfig, deploymentEnv, write, exitCodeFor, stopChild, initializeAdmin, main
+  APP_ARGS, appArgsFor, patchXhrAcceptEncoding, prepareDaemon, prepareWeb, prepareMirrorAccess,
+  identifier, credentials, gameConfig, deploymentEnv, write, exitCodeFor, stopChild, initializeAdmin, main
 };
-if (require.main === module) main().catch(error => { console.error(error.message); process.exit(1); });
+if (require.main === module) {
+  main().catch(error => { console.error(error.message); process.exit(1); });
+} else if (process.env.MCNET_XHR_ACCEPT_ENCODING === '1') {
+  patchXhrAcceptEncoding();
+}
